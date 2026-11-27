@@ -4,11 +4,12 @@ import Foundation
 // Watchlist quotes from Tencent's free endpoint (no key, realtime for A-shares,
 // supports sh/sz/hk/us prefixes in one batch request, GBK-encoded response):
 //   https://qt.gtimg.cn/q=sh600519,hk00700,usAAPL
-// Polled every 5s; the device and the mirror both render the pre-formatted
-// strings so the firmware stays dumb. The ASCII-only firmware draws the code
+// The device and the mirror both render the pre-formatted strings.
+// The ASCII-only firmware draws the code
 // itself and receives each CJK company name as an RGB565 strip from the Mac.
 final class StockMonitor {
-    struct Row {
+    struct Row: Codable {
+        let symbol: String // full Tencent symbol, including the exchange
         let code: String  // ASCII display code: "600519", "00700", "AAPL"
         let name: String  // CJK name, rendered for the mirror and device strip
         let price: String // pre-formatted
@@ -19,14 +20,16 @@ final class StockMonitor {
     static let symbolsKey = "stock_symbols"
     /// Comma-separated Tencent symbols ("sh600519,hk00700,usAAPL").
     static var symbols: [String] {
-        get {
-            let raw = UserDefaults.standard.string(forKey: symbolsKey) ?? "sh000001"
-            return raw.replacingOccurrences(of: "，", with: ",") // CN comma happens
-                .split(separator: ",")
-                .map { normalize(String($0)) }
-                .filter { !$0.isEmpty }
-        }
+        get { readSymbols(from: .standard) }
         set { UserDefaults.standard.set(newValue.joined(separator: ","), forKey: symbolsKey) }
+    }
+
+    private static func readSymbols(from defaults: UserDefaults) -> [String] {
+        let raw = defaults.string(forKey: symbolsKey) ?? "sh000001"
+        return raw.replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { normalize(String($0)) }
+            .filter { !$0.isEmpty }
     }
 
     /// Market prefix must be lowercase but the US ticker must stay UPPERCASE
@@ -44,6 +47,17 @@ final class StockMonitor {
         return prefix + body
     }
 
+    private struct QuoteCache: Codable {
+        var quotes: [String: Row] = [:]
+        var lastSnapshot: [String: Date] = [:]
+    }
+
+    private static let cacheKey = "stock_quote_cache_v1"
+    private let defaults: UserDefaults
+    private let session: URLSession
+    private let now: () -> Date
+    private var cache: QuoteCache
+    private var watchlist: [String] = []
     private let lock = NSLock()
     private var rows: [Row] = []
     private var timer: Timer?
@@ -61,13 +75,22 @@ final class StockMonitor {
     private var namesV2Data = Data([0])
     private var lastNamesKey = ""
 
+    init(defaults: UserDefaults = .standard, session: URLSession = .shared,
+         now: @escaping () -> Date = Date.init) {
+        self.defaults = defaults
+        self.session = session
+        self.now = now
+        cache = defaults.data(forKey: Self.cacheKey).flatMap {
+            try? JSONDecoder().decode(QuoteCache.self, from: $0)
+        } ?? QuoteCache()
+    }
+
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        fetch()
-        timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.fetch()
-        }
+        watchlist = Self.readSymbols(from: defaults)
+        publishQuotes()
+        poll()
     }
 
     func stop() {
@@ -78,20 +101,32 @@ final class StockMonitor {
         activeTask?.cancel()
         activeTask = nil
         requestGeneration += 1
+        saveCache()
     }
 
     func updateSymbols(_ symbols: [String]) {
-        Self.symbols = symbols
-        requestGeneration += 1
-        activeTask?.cancel()
-        activeTask = nil
-        let codes = Self.symbols.map(Self.displayCode)
+        defaults.set(symbols.joined(separator: ","), forKey: Self.symbolsKey)
+        watchlist = Self.readSymbols(from: defaults)
+        let retained = Set(watchlist)
+        cache.quotes = cache.quotes.filter { retained.contains($0.key) }
+        cache.lastSnapshot = cache.lastSnapshot.filter { retained.contains($0.key) }
+        publishQuotes()
+        saveCache()
+        poll()
+    }
+
+    private func publishQuotes() {
+        let latest = watchlist.compactMap { cache.quotes[$0] }
         lock.lock()
-        rows = codes.compactMap { code in rows.first { $0.code == code } }
-        let retained = rows
+        rows = latest
         lock.unlock()
-        renderNamesIfNeeded(retained)
-        fetch()
+        renderNamesIfNeeded(latest)
+    }
+
+    private func saveCache() {
+        if let data = try? JSONEncoder().encode(cache) {
+            defaults.set(data, forKey: Self.cacheKey)
+        }
     }
 
     var snapshot: [Row] {
@@ -188,34 +223,77 @@ final class StockMonitor {
         return out
     }
 
-    private func fetch() {
-        guard isRunning else { return }
+    private func poll() {
+        timer?.invalidate()
+        timer = nil
+        guard isRunning, !watchlist.isEmpty else { return }
+
+        let date = now()
+        let nextSecond = date.addingTimeInterval(1)
+        var nextCheck = Date.distantFuture
+        var due = Set<String>()
+        var snapshots: [String: Date] = [:]
+        for (market, symbols) in Dictionary(grouping: watchlist, by: StockMarket.init(symbol:)) {
+            let window = market.window(at: date)
+            nextCheck = min(nextCheck, window.until)
+            switch window.phase {
+            case .open:
+                due.formUnion(symbols)
+                nextCheck = min(nextCheck, nextSecond)
+            case .snapshot(let event):
+                for symbol in symbols where cache.lastSnapshot[symbol] != event {
+                    due.insert(symbol)
+                    snapshots[symbol] = event
+                }
+            case .pause:
+                break
+            }
+        }
+
+        if !due.isEmpty {
+            if activeTask == nil {
+                fetch(symbols: watchlist.filter { due.remove($0) != nil }, snapshots: snapshots)
+            } else {
+                // The last live request may still be in flight at the closing bell.
+                nextCheck = min(nextCheck, nextSecond)
+            }
+        }
+        let fireDate = Date(timeIntervalSinceNow: max(0, nextCheck.timeIntervalSince(now())))
+        let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in self?.poll() }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func fetch(symbols: [String], snapshots: [String: Date]) {
+        guard let url = Self.quoteURL(for: symbols) else { return }
         requestGeneration += 1
         let generation = requestGeneration
-        let symbols = Self.symbols
-        guard let url = Self.quoteURL(for: symbols) else {
-            lock.lock(); rows = []; lock.unlock()
-            renderNamesIfNeeded([])
-            return
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 5
-        activeTask?.cancel()
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let self = self, let data = data else { return }
-            let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-            let text = String(data: data, encoding: gbk)
-                ?? String(data: data, encoding: .isoLatin1) ?? ""
-            let parsed = Self.parse(text: text, order: symbols)
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            let parsed: [Row]
+            if error == nil, let data, let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                    CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+                let text = String(data: data, encoding: gbk) ?? String(data: data, encoding: .isoLatin1) ?? ""
+                parsed = Self.parse(text: text, order: symbols)
+            } else {
+                parsed = []
+            }
             DispatchQueue.main.async {
-                guard self.isRunning, self.requestGeneration == generation,
-                      Self.symbols == symbols else { return }
+                guard let self, self.isRunning, self.requestGeneration == generation else { return }
                 self.activeTask = nil
-                self.lock.lock()
-                self.rows = parsed
-                self.lock.unlock()
-                self.renderNamesIfNeeded(parsed)
+                let current = Set(self.watchlist)
+                for row in parsed where current.contains(row.symbol) {
+                    self.cache.quotes[row.symbol] = row
+                }
+                self.publishQuotes()
+                if !snapshots.isEmpty {
+                    for (symbol, event) in snapshots where current.contains(symbol) {
+                        self.cache.lastSnapshot[symbol] = event
+                    }
+                    self.saveCache()
+                }
             }
         }
         activeTask = task
@@ -244,6 +322,7 @@ final class StockMonitor {
                   let pct = Double(f[32]), pct.isFinite else { continue }
             // lowercase key so the case-normalized query symbol still matches
             bySymbol[symbol.lowercased()] = Row(
+                symbol: normalize(symbol),
                 code: displayCode(symbol),
                 name: f[1],
                 price: rawPrice,
