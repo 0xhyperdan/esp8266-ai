@@ -11,17 +11,15 @@ swift build -c release
 
 BIN_DIR=$(swift build -c release --show-bin-path)
 SOURCE_BINARY="$BIN_DIR/$APP_NAME"
-SOURCE_BUNDLE=$(/usr/bin/find "$SCRIPT_DIR/.build" \
-  -type d -path '*/release/AIClockBridge_AIClockBridge.bundle' \
-  -print -quit)
+SOURCE_BUNDLE="$BIN_DIR/AIClockBridge_AIClockBridge.bundle"
 
 if [[ ! -x "$SOURCE_BINARY" ]]; then
   print -u2 "Release binary was not produced: $SOURCE_BINARY"
   exit 1
 fi
 
-if [[ -z "$SOURCE_BUNDLE" || ! -d "$SOURCE_BUNDLE" ]]; then
-  print -u2 "Resource bundle was not produced."
+if [[ ! -d "$SOURCE_BUNDLE" ]]; then
+  print -u2 "Resource bundle was not produced: $SOURCE_BUNDLE"
   exit 1
 fi
 
