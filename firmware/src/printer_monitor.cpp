@@ -616,7 +616,7 @@ void poll() {
   // Networking is paced by the dedicated task, not the display loop.
 }
 
-bool ingestBridge(const char *, size_t) { return false; }
+bool ingestBridge(const char *, size_t, long *) { return false; }
 
 #else
 
@@ -652,17 +652,20 @@ bool clear(String &error) {
 
 void poll() {}
 
-bool ingestBridge(const char *payload, size_t length) {
+bool ingestBridge(const char *payload, size_t length, long *screenRev) {
 #if defined(ARDUINO_ARCH_ESP8266)
   Snapshot candidate;
-  if (!parseBridgeSnapshot(payload, length, candidate)) return false;
+  long parsedRev = -1;
+  if (!parseBridgeSnapshot(payload, length, candidate, &parsedRev)) return false;
   globalSnapshot = candidate;
   lastBridgePacketMs = millis();
   bridgeReceived = true;
+  if (screenRev) *screenRev = parsedRev;
   return true;
 #else
   (void)payload;
   (void)length;
+  (void)screenRev;
   return false;
 #endif
 }

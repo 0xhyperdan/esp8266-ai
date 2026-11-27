@@ -36,6 +36,7 @@ final class SerialLink {
     private enum WeatherAssetKind: String {
         case screen
         case astronaut
+        case printerScreen = "printer"
     }
 
     private enum WeatherAssetUploadPhase {
@@ -66,6 +67,7 @@ final class SerialLink {
     private let weatherMonitor: WeatherMonitor
     private let featurePreferences: FeaturePreferences
     private let printerStatusProvider: () -> PrinterStatus
+    private let printerScreenRenderer: PrinterScreenRenderer
 
     private var fd: Int32 = -1
     private var portPath = ""
@@ -88,18 +90,22 @@ final class SerialLink {
     private var weatherAssetUpload: WeatherAssetUpload?
     private var uploadedWeatherScreenRevision = -1
     private var uploadedWeatherAstronautRevision = -1
+    private var uploadedPrinterScreenRevision = -1
     private var lastWeatherAssetUploadAttemptAt = Date.distantPast
     private var reportedInfo = DeviceInfo()
 
     init(service: StatusService, stockMonitor: StockMonitor,
          weatherMonitor: WeatherMonitor,
          featurePreferences: FeaturePreferences = .shared,
-         printerStatusProvider: @escaping () -> PrinterStatus = { PrinterBridge.shared.snapshot() }) {
+         printerStatusProvider: @escaping () -> PrinterStatus = { PrinterBridge.shared.snapshot() },
+         printerScreenRenderer: PrinterScreenRenderer? = nil) {
         self.service = service
         self.stockMonitor = stockMonitor
         self.weatherMonitor = weatherMonitor
         self.featurePreferences = featurePreferences
         self.printerStatusProvider = printerStatusProvider
+        self.printerScreenRenderer = printerScreenRenderer
+            ?? PrinterScreenRenderer(statusProvider: printerStatusProvider)
     }
 
     func start() {
@@ -214,10 +220,11 @@ final class SerialLink {
             }
             return
         }
-        if displayMode == "printer", !reportedInfo.printer.native,
-           now.timeIntervalSince(lastPrinterAt) >= 2 {
+        // The envelope carries screen_rev, so native (ESP32) devices consume
+        // it purely as evidence that the rendered frame is still offered.
+        if displayMode == "printer", now.timeIntervalSince(lastPrinterAt) >= 2 {
             lastPrinterAt = now
-            send(Self.printerFrame(printerStatusProvider()))
+            send(Self.printerEnvelopeFrame(printerScreenRenderer.envelopeJSON()))
         }
         if now.timeIntervalSince(lastStatusAt) > 5 {
             lastStatusAt = now
@@ -228,6 +235,9 @@ final class SerialLink {
             if displayMode == "weather" {
                 send(frame("#WEATHER ", weatherMonitor.jsonData(now: now)))
                 beginWeatherAssetUploadIfNeeded(now: now)
+            }
+            if displayMode == "printer" {
+                beginPrinterAssetUploadIfNeeded(now: now)
             }
             if featurePreferences.isEnabled("stock") {
                 beginStockNamesUploadIfNeeded(now: now)
@@ -256,6 +266,15 @@ final class SerialLink {
     static func printerFrame(_ status: PrinterStatus) -> Data {
         var frame = Data("#PRINTER ".utf8)
         frame.append(status.jsonData())
+        frame.append(0x0a)
+        return frame
+    }
+
+    /// Envelope variant carrying screen_rev so the device can tell the
+    /// rendered frame is still being offered (freshness evidence).
+    static func printerEnvelopeFrame(_ payload: Data) -> Data {
+        var frame = Data("#PRINTER ".utf8)
+        frame.append(payload)
         frame.append(0x0a)
         return frame
     }
@@ -313,6 +332,7 @@ final class SerialLink {
         stockNamesUpload = nil
         uploadedWeatherScreenRevision = -1
         uploadedWeatherAstronautRevision = -1
+        uploadedPrinterScreenRevision = -1
         lastWeatherAssetUploadAttemptAt = .distantPast
         weatherAssetUpload = nil
         rxBuf.removeAll()
@@ -512,7 +532,7 @@ final class SerialLink {
               stockNamesUpload == nil, weatherAssetUpload == nil,
               now.timeIntervalSince(lastWeatherAssetUploadAttemptAt) >= 3 else { return }
 
-        let upload: WeatherAssetUpload?
+        var upload: WeatherAssetUpload?
         if let screen = weatherMonitor.wiredScreenSnapshot(now: now),
            screen.revision != uploadedWeatherScreenRevision {
             upload = WeatherAssetUpload(
@@ -531,9 +551,32 @@ final class SerialLink {
                 decodedSize: astronaut.decodedSize,
                 frames: astronaut.frames
             )
-        } else {
-            upload = nil
         }
+        beginAssetUpload(upload, label: "weather", now: now)
+    }
+
+    private func beginPrinterAssetUploadIfNeeded(now: Date) {
+        guard linked, fd >= 0, displayMode == "printer",
+              stockNamesUpload == nil, weatherAssetUpload == nil,
+              now.timeIntervalSince(lastWeatherAssetUploadAttemptAt) >= 3 else { return }
+
+        var upload: WeatherAssetUpload?
+        if let screen = printerScreenRenderer.wiredScreenSnapshot(),
+           screen.revision != uploadedPrinterScreenRevision {
+            upload = WeatherAssetUpload(
+                data: screen.encoded,
+                kind: .printerScreen,
+                revision: screen.revision,
+                decodedSize: screen.decodedSize,
+                frames: 0
+            )
+        }
+        beginAssetUpload(upload, label: "printer screen", now: now)
+    }
+
+    /// Single-flight sender for the #WEATHER_ASSET upload state machine; the
+    /// slot is shared with stock names so at most one binary upload runs.
+    private func beginAssetUpload(_ upload: WeatherAssetUpload?, label: String, now: Date) {
         guard let upload, !upload.data.isEmpty,
               upload.data.count <= Self.maximumWeatherAssetBytes else { return }
 
@@ -550,7 +593,7 @@ final class SerialLink {
         lastWeatherAssetUploadAttemptAt = now
         weatherAssetUpload = upload
         FileHandle.standardError.write(Data((
-            "[serial] uploading weather \(upload.kind.rawValue) revision \(upload.revision), " +
+            "[serial] uploading \(label) \(upload.kind.rawValue) revision \(upload.revision), " +
                 "\(upload.data.count)/\(upload.decodedSize) bytes\n"
         ).utf8))
         if !send(frame("#WEATHER_ASSET_BEGIN ", json)) {
@@ -563,7 +606,19 @@ final class SerialLink {
         line == "#WEATHER_SCREEN_NEEDED" && !uploadInProgress ? -1 : current
     }
 
+    static func printerScreenRevision(afterDeviceLine line: String,
+                                      current: Int, uploadInProgress: Bool) -> Int {
+        line == "#PRINTER_SCREEN_NEEDED" && !uploadInProgress ? -1 : current
+    }
+
     private func handleWeatherAssetUploadLine(_ line: String) -> Bool {
+        if line == "#PRINTER_SCREEN_NEEDED" {
+            uploadedPrinterScreenRevision = Self.printerScreenRevision(
+                afterDeviceLine: line, current: uploadedPrinterScreenRevision,
+                uploadInProgress: weatherAssetUpload != nil
+            )
+            return true
+        }
         if line == "#WEATHER_SCREEN_NEEDED" {
             uploadedWeatherScreenRevision = Self.weatherScreenRevision(
                 afterDeviceLine: line, current: uploadedWeatherScreenRevision,
@@ -599,9 +654,11 @@ final class SerialLink {
                 uploadedWeatherScreenRevision = upload.revision
             case .astronaut:
                 uploadedWeatherAstronautRevision = upload.revision
+            case .printerScreen:
+                uploadedPrinterScreenRevision = upload.revision
             }
             FileHandle.standardError.write(Data(
-                "[serial] weather \(upload.kind.rawValue) revision \(upload.revision) uploaded\n".utf8
+                "[serial] \(upload.kind.rawValue) revision \(upload.revision) uploaded\n".utf8
             ))
             finishWeatherAssetUpload(success: true)
             lastStatusAt = .distantPast

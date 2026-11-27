@@ -44,7 +44,8 @@ inline bool bridgeTemperature(JsonObjectConst object, const char *key,
   return true;
 }
 
-inline bool parseBridgeSnapshot(const char *payload, size_t length, Snapshot &result) {
+inline bool parseBridgeSnapshot(const char *payload, size_t length, Snapshot &result,
+                                long *screenRev = nullptr) {
   if (!payload || !length || length > kBridgePayloadLimit) return false;
   JsonDocument document;
   if (deserializeJson(document, payload, length, DeserializationOption::NestingLimit(2)))
@@ -53,6 +54,11 @@ inline bool parseBridgeSnapshot(const char *payload, size_t length, Snapshot &re
   const JsonObjectConst object = document.as<JsonObjectConst>();
   for (const char *key : {"supported", "configured", "enabled", "connected", "stale", "dual_nozzle"}) {
     if (!object[key].is<bool>()) return false;
+  }
+  if (screenRev) {
+    // Bridge-rendered screen revision; absent or negative = no frame offered.
+    JsonVariantConst rev = object["screen_rev"];
+    *screenRev = rev.is<int>() && !rev.is<bool>() ? rev.as<long>() : -1;
   }
   Snapshot next{};
   next.supported = true;

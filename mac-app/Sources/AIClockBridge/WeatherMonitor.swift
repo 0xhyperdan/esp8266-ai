@@ -815,7 +815,7 @@ final class WeatherMonitor {
         return result
     }
 
-    private static func rgb565Data(context: CGContext, width: Int, height: Int) -> Data? {
+    static func rgb565Data(context: CGContext, width: Int, height: Int) -> Data? {
         guard let bytes = context.data else { return nil }
         let pixels = bytes.bindMemory(to: UInt8.self, capacity: width * height * 4)
         var rgb565 = Data(capacity: width * height * 2)

@@ -31,6 +31,58 @@ if CommandLine.arguments.count >= 3,
     }
 }
 
+if CommandLine.arguments.count >= 3,
+   CommandLine.arguments[1] == "--render-printer-preview" {
+    // Renders exactly the RGB565 frame the device would receive and wraps it
+    // as PNG so the panel layout can be reviewed on a host without firmware.
+    var status = PrinterStatus()
+    status.supported = true
+    status.configured = true
+    status.enabled = true
+    status.connected = true
+    status.state = "RUNNING"
+    status.job = "benchy.gcode.3mf"
+    status.progress = 34
+    status.remainingMinutes = 45
+    status.layer = 8
+    status.totalLayers = 100
+    status.nozzle = 220
+    status.bed = 60
+    let renderer = PrinterScreenRenderer(statusProvider: { status })
+    let frame = renderer.screenRGB565()
+    let size = 240
+    guard frame.count == size * size * 2,
+          let rep = NSBitmapImageRep(
+              bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
+              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+              colorSpaceName: .deviceRGB, bytesPerRow: size * 4, bitsPerPixel: 32
+          ), let buffer = rep.bitmapData else {
+        FileHandle.standardError.write(Data("printer preview rendering failed\n".utf8))
+        exit(1)
+    }
+    let bytes = [UInt8](frame)
+    for index in 0..<(size * size) {
+        // Frame is big-endian RGB565: high byte first, exactly as the device
+        // interprets each row. Row 0 is the visual top, matching the blit order.
+        let value = (UInt16(bytes[index * 2]) << 8) | UInt16(bytes[index * 2 + 1])
+        buffer[index * 4 + 0] = UInt8(Double((value >> 11) & 0x1F) / 31.0 * 255.0)
+        buffer[index * 4 + 1] = UInt8(Double((value >> 5) & 0x3F) / 63.0 * 255.0)
+        buffer[index * 4 + 2] = UInt8(Double(value & 0x1F) / 31.0 * 255.0)
+        buffer[index * 4 + 3] = 255
+    }
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+        FileHandle.standardError.write(Data("printer preview encoding failed\n".utf8))
+        exit(1)
+    }
+    do {
+        try png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]), options: .atomic)
+        exit(0)
+    } catch {
+        FileHandle.standardError.write(Data("printer preview write failed: \(error)\n".utf8))
+        exit(1)
+    }
+}
+
 let port: UInt16 = 8765
 let service = StatusService()
 let featurePreferences = FeaturePreferences.shared
@@ -42,6 +94,7 @@ service.musicPlayingProvider = {
 let stockMonitor = StockMonitor()
 let weatherMonitor = WeatherMonitor()
 let printerBridge = PrinterBridge.shared
+let printerScreenRenderer = PrinterScreenRenderer(statusProvider: { printerBridge.snapshot() })
 
 // Wired fallback: if the clock is plugged in over USB, push status down
 // the serial line (works around AP client isolation; no WiFi setup needed).
@@ -49,7 +102,8 @@ let serialLink = SerialLink(
     service: service,
     stockMonitor: stockMonitor,
     weatherMonitor: weatherMonitor,
-    printerStatusProvider: { printerBridge.snapshot() }
+    printerStatusProvider: { printerBridge.snapshot() },
+    printerScreenRenderer: printerScreenRenderer
 )
 DeviceClient.wiredCommandHandler = { serialLink.sendCommand($0) }
 DeviceClient.wiredInfoProvider = { serialLink.deviceInfo }
@@ -60,7 +114,7 @@ let server = HTTPServer(port: port, routes: [
     "/music": { nowPlaying.jsonData() },
     "/stock": { stockMonitor.jsonData() },
     "/weather": { weatherMonitor.jsonData() },
-    "/printer": { printerBridge.jsonData() },
+    "/printer": { printerScreenRenderer.envelopeJSON() },
 ], binaryRoutes: [
     "/music/cover.raw": { nowPlaying.coverRGB565 },
     "/music/text.raw": { nowPlaying.textRGB565 },
@@ -68,6 +122,7 @@ let server = HTTPServer(port: port, routes: [
     "/stock/names-v2.raw": { stockMonitor.namesV2RGB565() },
     "/weather/screen.raw": { weatherMonitor.screenRGB565() },
     "/weather/astronaut.raw": { weatherMonitor.astronautRGB565() },
+    "/printer/screen.raw": { printerScreenRenderer.screenRGB565() },
 ])
 // Passive discovery: the clock polls us, so its source IP identifies it.
 // Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
@@ -75,7 +130,8 @@ let server = HTTPServer(port: port, routes: [
 server.onRequest = { path, ip in
     guard path == "/status" || path == "/music" || path == "/stock"
             || path == "/weather" || path == "/weather/screen.raw"
-            || path == "/weather/astronaut.raw" || path == "/printer",
+            || path == "/weather/astronaut.raw" || path == "/printer"
+            || path == "/printer/screen.raw",
           ip != "127.0.0.1", ip != "::1", !ip.isEmpty else { return }
     DeviceClient.devicePollAt = Date()
     DeviceClient.lastSeenIP = ip

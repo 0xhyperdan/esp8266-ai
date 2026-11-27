@@ -58,6 +58,8 @@ bool configure(const Config &config, String &error);
 bool clear(String &error);
 void poll();
 // Accept a complete normalized bridge snapshot only on ESP8266; never credentials.
-bool ingestBridge(const char *payload, size_t length);
+// When screenRev is non-null it receives the bridge-rendered screen revision
+// carried in the payload (-1 when absent, e.g. an older bridge).
+bool ingestBridge(const char *payload, size_t length, long *screenRev = nullptr);
 
 }  // namespace PrinterMonitor

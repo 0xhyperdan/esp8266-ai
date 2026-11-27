@@ -163,6 +163,22 @@ uint32_t weatherRowFingerprints[SCREEN_H];
 uint32_t updateCrc32(uint32_t crc, const uint8_t *data, size_t length);
 void renderWeatherBaseRow(int row, bool forceFullRepaint);
 
+// ---------- Bridge-rendered printer frame ----------
+// Like the weather page, the Mac renders the Chinese printer chrome as one
+// RGB565 frame. The device tracks the bridge's revision, repaints when it
+// changes, and falls back to the ASCII renderer without a frame source.
+long printerScreenRev = -1;
+long printerScreenDrawnRev = -1;
+bool printerFrameDrawn = false;
+unsigned long printerScreenDataMs = 0;
+unsigned long lastPrinterScreenRequestMs = 0;
+unsigned long lastPrinterScreenPollMs = 0;
+unsigned long lastPrinterFrameFetchMs = 0;
+void renderPrinterFrameRow(int row);
+void invalidatePrinterFrame();
+void maybeRefreshPrinterFrame(unsigned long nowMs);
+bool parsePrinterScreenRev(const char *payload, size_t length, long &outRev);
+
 
 // Bridge host is not asked for during first-time WiFi setup: the Mac/Windows
 // bridge discovers the device and pairs automatically (or set via /api/bridge).
@@ -682,6 +698,7 @@ void applyScreenRotation(uint8_t rotation) {
   weatherChromeDrawn = false;
   weatherScreenDrawnRev = -1;
   weatherLastSecond = -1;
+  invalidatePrinterFrame();
   if (!mainUiShown) return;
   DisplayMode mode = effectiveMode();
   if (mode == MODE_MUSIC) {
@@ -1081,8 +1098,37 @@ void pollPrinterBridge() {
     static char payload[2049];
     auto *stream = http.getStreamPtr();
     stream->setTimeout(750);
-    if (stream->readBytes(payload, length) == static_cast<size_t>(length))
-      PrinterMonitor::ingestBridge(payload, length);
+    long parsedRev = -1;
+    if (stream->readBytes(payload, length) == static_cast<size_t>(length) &&
+        PrinterMonitor::ingestBridge(payload, length, &parsedRev)) {
+      printerScreenRev = parsedRev;
+      if (parsedRev >= 0) printerScreenDataMs = millis();
+    }
+  }
+  http.end();
+}
+#endif
+
+#if defined(ESP32) && !AICLOCK_WIRED_ONLY
+// ESP32-S3 ingests printer telemetry natively over MQTT; the bridge is only
+// consulted for the rendered-screen revision so the Chinese frame stays fresh.
+void pollPrinterScreenRev() {
+  if (WiFi.status() != WL_CONNECTED || bridgeHost.length() == 0) return;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(750);
+  if (!http.begin(client, "http://" + bridgeHost + "/printer")) return;
+  const int code = http.GET();
+  const int length = http.getSize();
+  if (code == HTTP_CODE_OK && length > 0 && length <= 2048) {
+    static char payload[2049];
+    auto *stream = http.getStreamPtr();
+    stream->setTimeout(750);
+    if (stream->readBytes(payload, length) == static_cast<size_t>(length) &&
+        parsePrinterScreenRev(payload, length, printerScreenRev) &&
+        printerScreenRev >= 0) {
+      printerScreenDataMs = millis();
+    }
   }
   http.end();
 }
@@ -1435,6 +1481,7 @@ enum SerialWeatherAssetKind {
   SERIAL_WEATHER_NONE,
   SERIAL_WEATHER_SCREEN,
   SERIAL_WEATHER_ASTRONAUT,
+  SERIAL_WEATHER_PRINTER,
 };
 enum SerialRLEState {
   SERIAL_RLE_CONTROL,
@@ -1574,6 +1621,101 @@ void renderWeatherBaseRow(int row, bool forceFullRepaint) {
   }
 }
 
+// The printer frame has no firmware-owned rects and no per-row fingerprints:
+// the whole frame only repaints when the bridge's revision changes.
+void renderPrinterFrameRow(int row) {
+  if (row < 0 || row >= SCREEN_H) return;
+  tft.pushImage(0, row, SCREEN_W, 1, rowBuf);
+}
+
+void invalidatePrinterFrame() {
+  printerFrameDrawn = false;
+  printerScreenDrawnRev = -1;
+}
+
+// Parse just the rendered-screen revision out of a bridge printer envelope.
+// Native (ESP32) devices ignore the telemetry itself but still need the
+// revision as evidence that the bridge is still offering a frame.
+bool parsePrinterScreenRev(const char *payload, size_t length, long &outRev) {
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length, DeserializationOption::NestingLimit(1)))
+    return false;
+  JsonVariantConst rev = doc["screen_rev"];
+  if (!rev.is<int>() || rev.is<bool>()) return false;
+  outRev = rev.as<long>();
+  return true;
+}
+
+#if !AICLOCK_WIRED_ONLY
+bool drawPrinterFrameFromBridge() {
+  if (WiFi.status() != WL_CONNECTED || bridgeHost.length() == 0) return false;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(BRIDGE_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, "http://" + bridgeHost + "/printer/screen.raw")) return false;
+  const int code = http.GET();
+  if (code != HTTP_CODE_OK ||
+      (http.getSize() >= 0 && http.getSize() != SCREEN_W * SCREEN_H * 2)) {
+    http.end();
+    return false;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  stream->setTimeout(BRIDGE_HTTP_TIMEOUT_MS);
+  bool ok = true;
+  for (int row = 0; row < SCREEN_H; ++row) {
+    if (stream->readBytes((uint8_t *)rowBuf, SCREEN_W * 2) != (size_t)SCREEN_W * 2) {
+      ok = false;
+      break;
+    }
+    renderPrinterFrameRow(row);
+    yield();
+  }
+  http.end();
+  if (!ok) {
+    // A short read leaves a partially painted panel behind.
+    invalidatePrinterFrame();
+    return false;
+  }
+  printerScreenDrawnRev = printerScreenRev;
+  printerFrameDrawn = true;
+  printerScreenDataMs = millis();
+  if (HardwareFeatures::battery().present) drawBatteryIndicator();
+  return true;
+}
+#endif
+
+// Expiry, serial re-request and WiFi refetch for the bridge-rendered printer
+// frame. Fresh evidence arrives either as #PRINTER envelopes over USB (every
+// 2 s), the /printer poll on ESP8266 (every 2 s) or pollPrinterScreenRev on
+// ESP32 (every 5 s); without any for 15 s the ASCII renderer takes over.
+void maybeRefreshPrinterFrame(unsigned long nowMs) {
+  if (serialWeatherAssetActive) return; // rowBuf belongs to the serial transfer
+  if (printerFrameDrawn && nowMs - printerScreenDataMs >= 15000UL) {
+    invalidatePrinterFrame();
+  }
+#if !AICLOCK_WIRED_ONLY
+  if (printerScreenRev < 0) {
+    // The bridge no longer offers a frame (printer unconfigured or old app).
+    if (printerFrameDrawn) invalidatePrinterFrame();
+    return;
+  }
+  if (!printerFrameDrawn && wiredActive() &&
+      nowMs - lastPrinterScreenRequestMs >= 3000UL) {
+    lastPrinterScreenRequestMs = nowMs;
+    Serial.println("#PRINTER_SCREEN_NEEDED");
+  }
+#if defined(ARDUINO_ARCH_ESP8266)
+  if (wiredActive()) return; // the bridge pushes the frame over USB
+#endif
+  if (!printerFrameDrawn || printerScreenDrawnRev != printerScreenRev) {
+    if (nowMs - lastPrinterFrameFetchMs >= 1000UL) {
+      lastPrinterFrameFetchMs = nowMs;
+      drawPrinterFrameFromBridge();
+    }
+  }
+#endif
+}
+
 int base64Value(char ch) {
   if (ch >= 'A' && ch <= 'Z') return ch - 'A';
   if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
@@ -1629,6 +1771,13 @@ bool emitSerialWeatherPixel(uint8_t high, uint8_t low, bool renderScreenRows) {
     if (renderScreenRows && column + 1 == SCREEN_W) {
       renderWeatherBaseRow(
           serialWeatherScreenPixels / SCREEN_W - 1, !weatherChromeDrawn);
+    }
+  } else if (serialWeatherAssetKind == SERIAL_WEATHER_PRINTER) {
+    const size_t column = serialWeatherScreenPixels % SCREEN_W;
+    rowBuf[column] = ((uint16_t)low << 8) | high;
+    serialWeatherScreenPixels++;
+    if (renderScreenRows && column + 1 == SCREEN_W) {
+      renderPrinterFrameRow(serialWeatherScreenPixels / SCREEN_W - 1);
     }
   } else if (serialWeatherAssetKind == SERIAL_WEATHER_ASTRONAUT) {
     uint8_t *output = (uint8_t *)rowBuf;
@@ -1837,8 +1986,10 @@ void handleSerialWeatherAssetBegin(const char *payload) {
   const int frames = doc["frames"] | 0;
   const SerialWeatherAssetKind kind = !strcmp(kindValue, "screen")
       ? SERIAL_WEATHER_SCREEN
-      : (!strcmp(kindValue, "astronaut") ? SERIAL_WEATHER_ASTRONAUT
-                                           : SERIAL_WEATHER_NONE);
+      : (!strcmp(kindValue, "astronaut")
+             ? SERIAL_WEATHER_ASTRONAUT
+             : (!strcmp(kindValue, "printer") ? SERIAL_WEATHER_PRINTER
+                                              : SERIAL_WEATHER_NONE));
   if (kind == SERIAL_WEATHER_NONE || strcmp(encoding, "rle565") ||
       size == 0 || size > SERIAL_WEATHER_ASSET_MAX_BYTES || revision < 0) {
     Serial.println("#WEATHER_ASSET_ERR invalid_metadata");
@@ -1850,6 +2001,12 @@ void handleSerialWeatherAssetBegin(const char *payload) {
     Serial.println("#WEATHER_ASSET_ERR invalid_screen");
     return;
   }
+  if (kind == SERIAL_WEATHER_PRINTER &&
+      (decodedSize != (unsigned long)SCREEN_W * SCREEN_H * 2 ||
+       effectiveMode() != MODE_PRINTER)) {
+    Serial.println("#WEATHER_ASSET_ERR invalid_printer");
+    return;
+  }
   if (kind == SERIAL_WEATHER_ASTRONAUT &&
       (revision > 255 || frames <= 0 || frames > WEATHER_ASTRONAUT_FRAME_COUNT ||
        decodedSize != 2 + (unsigned long)frames * WEATHER_ASTRONAUT_FRAME_BYTES)) {
@@ -1857,7 +2014,7 @@ void handleSerialWeatherAssetBegin(const char *payload) {
     return;
   }
 
-  if (kind == SERIAL_WEATHER_SCREEN) {
+  if (kind == SERIAL_WEATHER_SCREEN || kind == SERIAL_WEATHER_PRINTER) {
     serialWeatherEncodedBuffer = (uint8_t *)malloc(size);
     if (!serialWeatherEncodedBuffer) {
       Serial.println("#WEATHER_ASSET_ERR buffer_alloc_failed");
@@ -1932,7 +2089,8 @@ void handleSerialWeatherAssetChunk(char *payload) {
   serialWeatherRunningCrc =
       updateCrc32(serialWeatherRunningCrc, serialTransferChunk, decodedLength);
   serialWeatherReceived += decodedLength;
-  if (serialWeatherAssetKind == SERIAL_WEATHER_SCREEN) {
+  if (serialWeatherAssetKind == SERIAL_WEATHER_SCREEN ||
+      serialWeatherAssetKind == SERIAL_WEATHER_PRINTER) {
     if (!serialWeatherEncodedBuffer ||
         serialWeatherReceived > serialWeatherEncodedCapacity) {
       clearSerialWeatherAssetUpload(true);
@@ -1959,7 +2117,7 @@ void handleSerialWeatherAssetEnd() {
   }
   const SerialWeatherAssetKind kind = serialWeatherAssetKind;
   const long revision = serialWeatherPendingRev;
-  if (kind == SERIAL_WEATHER_SCREEN) {
+  if (kind == SERIAL_WEATHER_SCREEN || kind == SERIAL_WEATHER_PRINTER) {
     // Decode once without painting.  CRC and RLE validation must both pass
     // before any row can affect either the panel or the fingerprint cache.
     serialWeatherRLEState = SERIAL_RLE_CONTROL;
@@ -1982,7 +2140,10 @@ void handleSerialWeatherAssetEnd() {
   if (!transferValid ||
       (kind == SERIAL_WEATHER_SCREEN &&
        (serialWeatherScreenPixels != (size_t)SCREEN_W * SCREEN_H ||
-        effectiveMode() != MODE_WEATHER))) {
+        effectiveMode() != MODE_WEATHER)) ||
+      (kind == SERIAL_WEATHER_PRINTER &&
+       (serialWeatherScreenPixels != (size_t)SCREEN_W * SCREEN_H ||
+        effectiveMode() != MODE_PRINTER))) {
     Serial.printf(
         "[weather] asset validation failed kind=%d received=%u/%u crc=%08lx/%08lx "
         "state=%d decoded=%u/%u pixels=%u mode=%d\n",
@@ -2025,18 +2186,30 @@ void handleSerialWeatherAssetEnd() {
     if (!decodeSerialWeatherRLE565(
             serialWeatherEncodedBuffer, serialWeatherReceived, true)) {
       clearSerialWeatherAssetUpload(true);
-      weatherChromeDrawn = false;
+      if (kind == SERIAL_WEATHER_PRINTER) {
+        invalidatePrinterFrame();
+      } else {
+        weatherChromeDrawn = false;
+      }
       Serial.println("#WEATHER_ASSET_ERR decode_failed");
       return;
     }
-    weatherScreenRev = revision;
-    weatherScreenDrawnRev = revision;
-    weatherChromeDrawn = true;
-    weatherBaseCacheValid = true;
-    weatherLastSecond = -1;
-    drawWeatherSeconds(true);
-    drawWeatherAstronautFrame(weatherAstronautFrame);
-    if (HardwareFeatures::battery().present) drawBatteryIndicator();
+    if (kind == SERIAL_WEATHER_PRINTER) {
+      printerScreenRev = revision;
+      printerScreenDrawnRev = revision;
+      printerFrameDrawn = true;
+      printerScreenDataMs = millis();
+      if (HardwareFeatures::battery().present) drawBatteryIndicator();
+    } else {
+      weatherScreenRev = revision;
+      weatherScreenDrawnRev = revision;
+      weatherChromeDrawn = true;
+      weatherBaseCacheValid = true;
+      weatherLastSecond = -1;
+      drawWeatherSeconds(true);
+      drawWeatherAstronautFrame(weatherAstronautFrame);
+      if (HardwareFeatures::battery().present) drawBatteryIndicator();
+    }
   }
 
   clearSerialWeatherAssetUpload(false);
@@ -2092,7 +2265,15 @@ void handleSerialFrame(char *line) {
     return;
   }
   if (!strncmp(line, "#PRINTER ", 9)) {
-    PrinterMonitor::ingestBridge(line + 9, strlen(line + 9));
+    const char *payload = line + 9;
+    long parsedRev = -1;
+    if (!PrinterMonitor::ingestBridge(payload, strlen(payload), &parsedRev)) {
+      // Native (ESP32) devices ignore bridge telemetry but still need the
+      // rendered-screen revision as bridge-frame evidence.
+      if (!parsePrinterScreenRev(payload, strlen(payload), parsedRev)) return;
+    }
+    printerScreenRev = parsedRev;
+    if (parsedRev >= 0) printerScreenDataMs = millis();
     return;
   }
   if (!strncmp(line, "#CMD ", 5)) {
@@ -2354,6 +2535,7 @@ void handleApiDisplay() {
     return;
   }
   Serial.printf("[api] display mode = %s\n", mode.c_str());
+  invalidatePrinterFrame();
   if (displayMode == MODE_MUSIC) {
     musicChromeDrawn = false;
     lastMusicPollMs = 0; // poll + draw on the next loop tick
@@ -2668,6 +2850,9 @@ void loop() {
   DisplayMode eff = effectiveMode();
   if (eff != lastEffectiveMode) {
     PrinterScreen::release();
+    // Any mode change drops the bridge-rendered printer frame; re-entering
+    // printer mode re-fetches (or re-requests over USB) before falling back.
+    invalidatePrinterFrame();
     lastEffectiveMode = eff;
     if (eff == MODE_MUSIC) {
       musicChromeDrawn = false;
@@ -2731,12 +2916,21 @@ void loop() {
     }
   } else if (eff == MODE_PRINTER) {
 #if defined(ARDUINO_ARCH_ESP8266) && !AICLOCK_WIRED_ONLY
-    if (!wiredActive() && nowMs - lastPrinterPollMs >= 2000UL) {
+    if (!wiredActive() && !serialWeatherAssetActive &&
+        nowMs - lastPrinterPollMs >= 2000UL) {
       lastPrinterPollMs = nowMs;
       pollPrinterBridge();
     }
 #endif
-    PrinterScreen::draw();
+#if defined(ESP32) && !AICLOCK_WIRED_ONLY
+    if (!serialWeatherAssetActive &&
+        nowMs - lastPrinterScreenPollMs >= 5000UL) {
+      lastPrinterScreenPollMs = nowMs;
+      pollPrinterScreenRev();
+    }
+#endif
+    maybeRefreshPrinterFrame(nowMs);
+    if (!printerFrameDrawn) PrinterScreen::draw();
   } else if (eff == MODE_SALARY) {
     drawSalaryScreen();
   }

@@ -82,7 +82,7 @@ Bridge-facing endpoints:
 |---|---|---|
 | GET | `/status` | Minimal timestamp/music heartbeat |
 | GET | `/music`, `/stock`, `/weather` | Feature payloads |
-| GET | `/music/*.raw`, `/stock/names*.raw`, `/weather/*.raw` | RGB565/compressed assets |
+| GET | `/music/*.raw`, `/stock/names*.raw`, `/weather/*.raw`, `/printer/screen.raw` | RGB565/compressed assets |
 
 Device administration:
 

@@ -66,8 +66,18 @@ ESP8266 marks data stale/offline rather than treating the last state as live.
 
 The page shows state, job name, progress, remaining minutes, layers, nozzle
 temperature, and bed temperature. Unknown values appear as `--`.
-Chinese job names are available in the Mac preview; the device's built-in font
-uses a generic job label when a job name is not printable ASCII.
+
+When a Mac bridge with a configured printer is available, the device displays a
+bridge-rendered RGB565 frame of the Chinese dashboard (the same `PrinterScene`
+used by the menu-bar preview), fetched over Wi-Fi from `/printer/screen.raw` or
+pushed over USB as a `#WEATHER_ASSET` upload with `kind=printer`. The `/printer`
+envelope and USB `#PRINTER` frame carry `screen_rev`; the device refetches or
+re-requests the frame when the revision changes, and falls back to the
+built-in ASCII renderer after 15 seconds without fresh bridge evidence, or when
+the printer is not configured in the bridge. The device's built-in font has no
+CJK glyphs, so its fallback screen uses English labels and a generic job name
+when a job name is not printable ASCII. The Mac offers `--render-printer-preview
+<out.png>` to render the exact frame bytes as PNG for host-side review.
 
 MQTT reports are incremental: missing fields preserve previous known values,
 not zero. A changed job resets job-specific counters. A connected socket with

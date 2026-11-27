@@ -14,6 +14,18 @@ final class StatusTransportTests: XCTestCase {
             uploadInProgress: false), 42)
     }
 
+    func testDeviceCanRequestPrinterFrameWithoutInterruptingUpload() {
+        XCTAssertEqual(SerialLink.printerScreenRevision(
+            afterDeviceLine: "#PRINTER_SCREEN_NEEDED", current: 7,
+            uploadInProgress: false), -1)
+        XCTAssertEqual(SerialLink.printerScreenRevision(
+            afterDeviceLine: "#PRINTER_SCREEN_NEEDED", current: 7,
+            uploadInProgress: true), 7)
+        XCTAssertEqual(SerialLink.printerScreenRevision(
+            afterDeviceLine: "#WEATHER_SCREEN_NEEDED", current: 7,
+            uploadInProgress: false), 7)
+    }
+
     func testStatusEnvelopeContainsOnlyHeartbeatFields() throws {
         let envelope = StatusEnvelope(timestamp: 1_800_000_000, musicPlaying: true)
         let object = try XCTUnwrap(
