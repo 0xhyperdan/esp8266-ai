@@ -5,12 +5,44 @@ final class PrinterBridgeTests: XCTestCase {
     final class Credentials: PrinterCredentialStore {
         var values: [String: String] = [:]
         var failDelete = false
-        func read(identity: String) throws -> String? { values[identity] }
+        var delayedRead: (() -> String?)?
+        func read(identity: String) throws -> String? {
+            if let delayedRead { return delayedRead() }
+            return values[identity]
+        }
         func save(_ value: String, identity: String) throws { values[identity] = value }
         func delete(identity: String) throws {
             if failDelete { throw PrinterBridgeError.keychain }
             values.removeValue(forKey: identity)
         }
+    }
+
+    func testWaitingForKeychainLeavesSharedHTTPStatusAndSleepResponsive() throws {
+        let suite = "PrinterBridgeTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = Credentials()
+        let waiting = expectation(description: "Automatic credential lookup started")
+        let releaseRead = DispatchSemaphore(value: 0)
+        store.delayedRead = {
+            waiting.fulfill()
+            _ = releaseRead.wait(timeout: .now() + 5)
+            return nil
+        }
+        let bridge = PrinterBridge(defaults: defaults, credentials: store)
+        let config = PrinterBridgeConfiguration(host: "192.168.1.100", serial: "TEST123", enabled: true)
+        try bridge.configure(config, accessCode: "test1234")
+        bridge.start()
+        wait(for: [waiting], timeout: 2)
+        defer { releaseRead.signal() }
+        let responsive = expectation(description: "Snapshot and stop returned with the prompt still pending")
+        DispatchQueue.global().async {
+            XCTAssertTrue(bridge.snapshot().enabled)
+            bridge.stop()
+            XCTAssertFalse(bridge.snapshot().connected)
+            responsive.fulfill()
+        }
+        wait(for: [responsive], timeout: 1)
     }
 
     func testValidation() {

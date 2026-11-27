@@ -87,6 +87,8 @@ final class PrinterBridge: RuntimeActivity {
     private let defaults: UserDefaults
     private let credentials: PrinterCredentialStore
     private let queue = DispatchQueue(label: "AIClockBridge.printer-lan")
+    private let credentialQueue = DispatchQueue(label: "AIClockBridge.printer-credentials")
+    private var credentialReadPending = false
     private var config: PrinterBridgeConfiguration
     private var running = false
     private var connection: NWConnection?
@@ -120,17 +122,17 @@ final class PrinterBridge: RuntimeActivity {
             let previous = config
             if !accessCode.isEmpty {
                 guard PrinterBridgeConfiguration.validCode(accessCode) else { throw PrinterBridgeError.codeRequired }
-                try credentials.save(accessCode, identity: next.identity)
+                try credentialQueue.sync { try credentials.save(accessCode, identity: next.identity) }
             } else {
                 guard next.identity == previous.identity,
-                      let saved = try credentials.read(identity: next.identity),
+                      let saved = try credentialQueue.sync(execute: { try credentials.read(identity: next.identity) }),
                       PrinterBridgeConfiguration.validCode(saved) else { throw PrinterBridgeError.codeRequired }
             }
             // Do not leave an abandoned printer's access code behind.
             if previous.isValid && previous.identity != next.identity {
-                do { try credentials.delete(identity: previous.identity) }
+                do { try credentialQueue.sync { try credentials.delete(identity: previous.identity) } }
                 catch {
-                    try? credentials.delete(identity: next.identity)
+                    try? credentialQueue.sync { try credentials.delete(identity: next.identity) }
                     throw error
                 }
             }
@@ -148,7 +150,7 @@ final class PrinterBridge: RuntimeActivity {
 
     func forget() throws {
         try queue.sync {
-            try credentials.delete(identity: config.identity)
+            try credentialQueue.sync { try credentials.delete(identity: config.identity) }
             disconnect()
             timer?.cancel(); timer = nil
             config = PrinterBridgeConfiguration()
@@ -233,13 +235,27 @@ final class PrinterBridge: RuntimeActivity {
     }
 
     private func connect() {
-        guard running && config.enabled && config.isValid else { return }
-        let code: String
-        do {
-            guard let saved = try credentials.read(identity: config.identity),
-                  PrinterBridgeConfiguration.validCode(saved) else { throw PrinterBridgeError.codeRequired }
-            code = saved
-        } catch { fail("无法读取打印机访问码，请检查钥匙串设置"); return }
+        guard running, config.enabled, config.isValid, !credentialReadPending else { return }
+        // A Keychain prompt can stay open indefinitely. Keep the telemetry queue
+        // available to the menu and the HTTP server while the user decides.
+        credentialReadPending = true
+        let identity = config.identity
+        let token = generation
+        credentialQueue.async { [self] in
+            let saved = try? credentials.read(identity: identity)
+            queue.async { [self] in
+                credentialReadPending = false
+                guard token == generation, running else { return }
+                guard let saved, PrinterBridgeConfiguration.validCode(saved) else {
+                    fail("无法读取打印机访问码，请检查钥匙串设置")
+                    return
+                }
+                openConnection(accessCode: saved)
+            }
+        }
+    }
+
+    private func openConnection(accessCode code: String) {
         generation &+= 1
         let token = generation
         let tls = NWProtocolTLS.Options()
