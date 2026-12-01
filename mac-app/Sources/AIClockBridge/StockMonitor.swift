@@ -17,6 +17,8 @@ final class StockMonitor {
         let pct: String   // "+1.24%"
         let up: Int       // 1 rising / -1 falling / 0 flat
         var receivedAt: Date? // Older on-disk quotes have no receipt timestamp.
+        var previousClose: String?
+        var quoteDay: Int? // YYYYMMDD in the exchange's time zone, supplied by Tencent.
     }
 
     static let symbolsKey = "stock_symbols"
@@ -52,6 +54,7 @@ final class StockMonitor {
     private struct QuoteCache: Codable {
         var quotes: [String: Row] = [:]
         var lastSnapshot: [String: Date] = [:]
+        var hasDailyReferenceFields: Bool?
     }
 
     private static let cacheKey = "stock_quote_cache_v1"
@@ -102,6 +105,11 @@ final class StockMonitor {
         cache = defaults.data(forKey: Self.cacheKey).flatMap {
             try? JSONDecoder().decode(QuoteCache.self, from: $0)
         } ?? QuoteCache()
+        if cache.hasDailyReferenceFields != true {
+            // Upgrade previously completed snapshots once, including after the close.
+            cache.lastSnapshot.removeAll()
+            cache.hasDailyReferenceFields = true
+        }
         resolvedNames = defaults.dictionary(forKey: Self.companyNamesKey) as? [String: String] ?? [:]
         portfolioQuotes = cache.quotes
     }
@@ -543,7 +551,7 @@ final class StockMonitor {
     }
 
     /// Response is lines of `v_sh600519="1~贵州茅台~600519~1212.00~...";`
-    /// fields split by "~": [1]=name [3]=price [31]=change [32]=change%.
+    /// Fields include [3]=last, [4]=previous close, [30]=exchange-local time.
     static func parse(text: String, order: [String]) -> [Row] {
         var bySymbol: [String: Row] = [:]
         for line in text.split(whereSeparator: { $0.isNewline }) {
@@ -557,6 +565,7 @@ final class StockMonitor {
             guard let price = Double(rawPrice), price.isFinite,
                   let chg = Double(f[31]), chg.isFinite,
                   let pct = Double(f[32]), pct.isFinite else { continue }
+            let close = f[4].trimmingCharacters(in: .whitespacesAndNewlines)
             // lowercase key so the case-normalized query symbol still matches
             bySymbol[symbol.lowercased()] = Row(
                 symbol: normalize(symbol),
@@ -564,9 +573,24 @@ final class StockMonitor {
                 name: f[1],
                 price: rawPrice,
                 pct: String(format: "%+.2f%%", pct),
-                up: chg > 0 ? 1 : (chg < 0 ? -1 : 0))
+                up: chg > 0 ? 1 : (chg < 0 ? -1 : 0),
+                previousClose: Double(close).map { $0.isFinite && $0 > 0 } == true ? close : nil,
+                quoteDay: quoteDay(from: f[30]))
         }
         return order.compactMap { bySymbol[$0.lowercased()] }
+    }
+
+    private static func quoteDay(from timestamp: String) -> Int? {
+        // CN: YYYYMMDDhhmmss; HK and US: YYYY/MM/DD or YYYY-MM-DD followed by time.
+        let bytes = Array(timestamp.utf8.prefix(10))
+        let digits: [UInt8]
+        if bytes.count == 10, (bytes[4] == 45 || bytes[4] == 47), bytes[4] == bytes[7] {
+            digits = Array(bytes[0..<4] + bytes[5..<7] + bytes[8..<10])
+        } else {
+            digits = Array(bytes.prefix(8))
+        }
+        guard digits.count == 8, digits.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return digits.reduce(0) { $0 * 10 + Int($1 - 48) }
     }
 
     /// "sh600519" -> "600519", "usAAPL" -> "AAPL", "hk00700" -> "00700"

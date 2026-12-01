@@ -206,13 +206,19 @@ final class PortfolioTests: XCTestCase {
 
     func testRenderedDashboardAtPanelSizeAndAnimation() throws {
         let holdings = try PortfolioHolding.validate([
-            .init(symbol: "sh600519", cost: "1380.50", quantity: "10"),
-            .init(symbol: "sz000001", cost: "12.50", quantity: "200")
+            .init(symbol: "sz009981", cost: "24", quantity: "100"),
+            .init(symbol: "sh609982", cost: "36", quantity: "80")
         ])
-        let quotes = [quote("sh600519", "1512.80"), quote("sz000001", "12.10")]
+        var first = quote("sz009981", "25"), second = quote("sh609982", "35.50")
+        first.previousClose = "25.80"
+        second.previousClose = "35.20"
+        first.quoteDay = 20261201
+        second.quoteDay = 20261201
         let sample = PortfolioValuation.page(holdings: holdings,
-            quotes: Dictionary(uniqueKeysWithValues: quotes.map { ($0.symbol, $0) }), at: open, elapsed: 0)
-        XCTAssertEqual(sample.pnl, "+1243.00")
+            quotes: [first.symbol: first, second.symbol: second],
+            companyNames: [first.symbol: "晨星科技", second.symbol: "远海制造"], at: open, elapsed: 0)
+        XCTAssertEqual(sample.pnl, "+60.00")
+        XCTAssertEqual(sample.dailyPnl, "-56.00")
         func render(_ page: PortfolioPage, time: Double, reduce: Bool = false) throws -> Data {
             let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 240, pixelsHigh: 240,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -222,7 +228,7 @@ final class PortfolioTests: XCTestCase {
             ctx.scaleBy(x: 1, y: -1)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-            PortfolioScene.draw(page, time: time, changedAt: 0, reduceMotion: reduce)
+            PortfolioScene.draw(page, time: time, changedAt: 0, dailyChangedAt: 0, reduceMotion: reduce)
             NSGraphicsContext.restoreGraphicsState()
             XCTAssertEqual(rep.pixelsWide, 240)
             XCTAssertEqual(rep.pixelsHigh, 240)
@@ -236,8 +242,8 @@ final class PortfolioTests: XCTestCase {
         let png = try render(sample, time: 0.25)
         let live = try XCTUnwrap(NSBitmapImageRep(data: png))
         XCTAssertEqual(pixel565(live, 4, 4), 0x0000)
-        XCTAssertEqual(pixel565(live, 216, 80), 0x0000)
-        XCTAssertEqual(pixel565(live, 187, 50), 0xFE69)
+        XCTAssertEqual(pixel565(live, 13, 75), 0x0746)
+        XCTAssertEqual(pixel565(live, 104, 15), 0xFE69)
         XCTAssertEqual(pixel565(live, 13, 196), 0xFA06)
         XCTAssertEqual(pixel565(live, 13, 222), 0x0746)
         let empty = try XCTUnwrap(NSBitmapImageRep(data: render(.empty, time: 0)))

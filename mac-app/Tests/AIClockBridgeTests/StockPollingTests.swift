@@ -263,14 +263,14 @@ final class StockPollingTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
         }
         let holdings = try PortfolioHolding.validate([
-            .init(symbol: "sz002241", cost: "10", quantity: "100"),
-            .init(symbol: "sh601888", cost: "12", quantity: "100")
+            .init(symbol: "sz009981", cost: "10", quantity: "100"),
+            .init(symbol: "sh609982", cost: "12", quantity: "100")
         ])
         try monitor.updateHoldings(holdings)
         monitor.configureSources(watchlist: false, portfolio: true)
         monitor.start()
         var editorResult: String?
-        monitor.resolveCompanyName(for: "SZ002241") { editorResult = $0 }
+        monitor.resolveCompanyName(for: "SZ009981") { editorResult = $0 }
         XCTAssertTrue(waitUntil { requests.count == 3 })
         for request in requests {
             let url = try XCTUnwrap(request.request.url)
@@ -281,17 +281,17 @@ final class StockPollingTests: XCTestCase {
             }
             XCTAssertEqual(url.host, "smartbox.gtimg.cn")
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "q" }?.value
-            request.finish(body: query == "002241"
-                ? #"v_hint="sh~002241~错误名称~x~GP^sz~002241~\u6b4c\u5c14\u80a1\u4efd~g~GP-A""#
-                : #"v_hint="sh~601888~中国中免~z~GP-A""#)
+            request.finish(body: query == "009981"
+                ? #"v_hint="sh~009981~错误名称~x~GP^sz~009981~\u6668\u661f\u79d1\u6280~g~GP-A""#
+                : #"v_hint="sh~609982~远海制造~z~GP-A""#)
         }
-        XCTAssertTrue(waitUntil { editorResult == "歌尔股份" && monitor.companyName(for: "sh601888") == "中国中免" })
+        XCTAssertTrue(waitUntil { editorResult == "晨星科技" && monitor.companyName(for: "sh609982") == "远海制造" })
         let frameData = monitor.portfolioData(at: lunch)
         let page = try JSONDecoder().decode(PortfolioPage.self, from: frameData)
         XCTAssertEqual(page.state, .waiting)
         XCTAssertEqual(page.pnl, "--")
-        XCTAssertEqual(page.rows.map(\.code), ["002241", "601888"])
-        XCTAssertEqual(page.rows.compactMap(\.name), ["歌尔股份", "中国中免"])
+        XCTAssertEqual(page.rows.map(\.code), ["009981", "609982"])
+        XCTAssertEqual(page.rows.compactMap(\.name), ["晨星科技", "远海制造"])
         for row in page.rows {
             let pixels = try XCTUnwrap(row.nameBitmap)
             XCTAssertEqual(pixels.count, 128)
@@ -324,12 +324,12 @@ final class StockPollingTests: XCTestCase {
     func testStockPickerKeepsTheSelectedExchangeAndNeverSavesAnAmbiguousQuery() throws {
         let suite = "StockPicker.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defaults.set(["sz002241": "歌尔股份"], forKey: "stock_portfolio_company_names_v1")
+        defaults.set(["sz009981": "晨星科技"], forKey: "stock_portfolio_company_names_v1")
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [QuoteRequest.self]
         let session = URLSession(configuration: config)
         let monitor = StockMonitor(defaults: defaults, session: session)
-        let original = try PortfolioHolding.validate([.init(symbol: "sz002241", cost: "12", quantity: "30")])
+        let original = try PortfolioHolding.validate([.init(symbol: "sz009981", cost: "12", quantity: "30")])
         try monitor.updateHoldings(original)
         let controller = PortfolioWindowController(monitor: monitor)
         let window = try XCTUnwrap(controller.window)
@@ -364,38 +364,38 @@ final class StockPollingTests: XCTestCase {
                 .queryItems?.first { $0.name == "q" }?.value ?? ""
             queries.append(term)
             switch term {
-            case "中免":
-                request.finish(body: #"v_hint="hk~17178~中免购A~z~QZ^sh~601888~中国中免~z~GP-A^hk~01880~中国中免~z~GP""#)
+            case "远海":
+                request.finish(body: #"v_hint="hk~09983~远海购A~z~QZ^sh~609982~远海制造~z~GP-A^hk~09982~远海制造~z~GP""#)
             case "000001":
                 request.finish(body: #"v_hint="sh~000001~上证指数~s~ZS^sz~000001~平安银行~p~GP-A""#)
-            case "002241": request.finish(body: #"v_hint="sz~002241~歌尔股份~g~GP-A""#)
+            case "009981": request.finish(body: #"v_hint="sz~009981~晨星科技~g~GP-A""#)
             default: request.finish(body: #"v_hint="N""#)
             }
         }
-        XCTAssertEqual(try field().stringValue, "歌尔股份")
-        let editor = try enter("中免")
+        XCTAssertEqual(try field().stringValue, "晨星科技")
+        let editor = try enter("远海")
         XCTAssertTrue(waitUntil { table()?.numberOfRows == 3 })
-        XCTAssertEqual(editor.string, "中免")
+        XCTAssertEqual(editor.string, "远海")
         save.performClick(nil)
         XCTAssertEqual(monitor.holdings, original)
         let stock = try field()
         for _ in 0..<2 { XCTAssertTrue(stock.control(stock, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))) }
         XCTAssertTrue(stock.control(stock, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
-        XCTAssertEqual(editor.string, "中国中免")
-        XCTAssertTrue(stock.toolTip?.contains("hk01880") == true)
+        XCTAssertEqual(editor.string, "远海制造")
+        XCTAssertTrue(stock.toolTip?.contains("hk09982") == true)
         save.performClick(nil)
-        XCTAssertEqual(monitor.holdings.first?.symbol, "hk01880")
+        XCTAssertEqual(monitor.holdings.first?.symbol, "hk09982")
         XCTAssertEqual(monitor.holdings.first?.currency, .hkd)
         let ambiguous = try enter("000001")
         XCTAssertTrue(waitUntil { table()?.numberOfRows == 2 })
         XCTAssertEqual(ambiguous.string, "000001")
         save.performClick(nil)
-        XCTAssertEqual(monitor.holdings.first?.symbol, "hk01880")
-        let exact = try enter("002241")
-        XCTAssertTrue(waitUntil { exact.string == "歌尔股份" })
+        XCTAssertEqual(monitor.holdings.first?.symbol, "hk09982")
+        let exact = try enter("009981")
+        XCTAssertTrue(waitUntil { exact.string == "晨星科技" })
         save.performClick(nil)
         XCTAssertEqual(monitor.holdings, original)
-        XCTAssertEqual(queries.filter { $0 == "中免" }.count, 1)
+        XCTAssertEqual(queries.filter { $0 == "远海" }.count, 1)
     }
 
     func testStockPickerIgnoresOldSearchesAndWaitsForMarkedText() throws {
@@ -426,15 +426,15 @@ final class StockPollingTests: XCTestCase {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
         XCTAssertTrue(editor.hasMarkedText())
         XCTAssertTrue(requests.isEmpty)
-        editor.insertText("002241", replacementRange: editor.markedRange())
+        editor.insertText("009981", replacementRange: editor.markedRange())
         XCTAssertTrue(waitUntil { requests.count == 1 })
-        requests[0].finish(body: #"v_hint="sz~002241~歌尔股份~gegf~GP-A""#)
-        editor.insertText("601888", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        requests[0].finish(body: #"v_hint="sz~009981~晨星科技~cxkj~GP-A""#)
+        editor.insertText("609982", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         XCTAssertTrue(waitUntil { requests.count == 2 })
-        XCTAssertEqual(editor.string, "601888")
-        requests[1].finish(body: #"v_hint="sh~601888~中国中免~zgzm~GP-A""#)
-        XCTAssertTrue(waitUntil { editor.string == "中国中免" })
-        XCTAssertEqual(try field.symbolForSaving(row: 0, retry: false, afterMatching: {}), "sh601888")
+        XCTAssertEqual(editor.string, "609982")
+        requests[1].finish(body: #"v_hint="sh~609982~远海制造~yhzz~GP-A""#)
+        XCTAssertTrue(waitUntil { editor.string == "远海制造" })
+        XCTAssertEqual(try field.symbolForSaving(row: 0, retry: false, afterMatching: {}), "sh609982")
     }
 
     func testBareTickerNeedsDirectoryConfirmationEvenWithCachedHoldings() {

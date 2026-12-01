@@ -28,7 +28,7 @@ This retro mini-TV defaults to a weather clock and can switch between music, sto
 |---|---|
 | <img src="docs/images/weather-clock.png" width="240" alt="Weather clock"> | **FuBoTV weather clock**<br>Reuses the factory weather, humidity, and astronaut artwork to show weather, air quality, date/time, temperature, and humidity. macOS supports automatic location or a manual city; the device ticks seconds locally. |
 | <img src="docs/images/music.jpg" width="360" alt="Music playback"> | **Now-playing display**<br>Album art, title, artist, and progress stay in sync. Music temporarily replaces the default weather page and returns when playback stops. |
-| <img src="docs/images/portfolio.png" width="240" alt="Example portfolio dashboard"> | **Portfolio dashboard (Mac bridge)**<br>Right-click the menu-bar icon and open the portfolio editor to match a symbol or search by company name, then enter the average unit cost and quantity. The panel groups market value, cost, unrealized P&L, and return by quote currency. It refreshes every second during trading and rotates through pairs of positions every eight seconds. Select the portfolio display mode on firmware 1.2.0 or later. |
+| <img src="docs/images/portfolio.png" width="240" alt="Example portfolio dashboard"> | **Portfolio dashboard (Mac bridge)**<br>Right-click the menu-bar icon and open the portfolio editor to match a symbol or search by company name, then enter the average unit cost and quantity. The panel shows daily and unrealized P&L side by side for each quote currency, above market value, cost and position details. Daily P&L uses the current quantity and the previous close. Missing same-day quotes display `--`. It refreshes every second during trading and rotates through pairs of positions every eight seconds. Use bridge and firmware 1.4.0 or later for daily P&L. |
 
 Also included:
 
@@ -38,7 +38,7 @@ Also included:
 
 ## Getting started
 
-You need an SD2 mini-TV board ([open hardware](https://oshwhub.com/q21182889/sd2), also available [pre-assembled](https://mobile.yangkeduo.com/goods.html?ps=OuPjGMWE82)) and a USB **data** cable.
+You need an SD2 mini-TV board ([open hardware](https://oshwhub.com/q21182889/sd2)) and a USB **data** cable.
 
 1. Open the [web flasher](https://mac.qust.me/#flash) in Chrome or Edge and flash the device.
 2. On first boot, join the `AI-Clock-Setup` hotspot and configure home Wi-Fi at `192.168.4.1`.

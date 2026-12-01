@@ -82,6 +82,8 @@ struct PortfolioPage: Codable, Equatable {
         let pnl: String
         let pct: String
         let dir: Int
+        var dailyPnl: String? = nil
+        var dailyDir: Int? = nil
     }
 
     let state: State
@@ -94,6 +96,9 @@ struct PortfolioPage: Codable, Equatable {
     let rows: [Row]
     let page: Int
     let pages: Int
+    var dailyPnl: String? = nil
+    var dailyPct: String? = nil
+    var dailyDir: Int? = nil
 
     static let empty = Self(state: .empty, currency: "", pnl: "--", pct: "--", dir: 0,
                             value: "--", cost: "--", rows: [], page: 1, pages: 1)
@@ -128,28 +133,49 @@ enum PortfolioValuation {
                                  rowOffset: Int, index: Int, count: Int) -> PortfolioPage {
         var cost: Decimal = 0
         var value: Decimal = 0
+        var previousValue: Decimal = 0
+        var dailyTotal: Decimal = 0
+        var dailyComplete = true
+        var groupDay: Int?
         var rows: [PortfolioPage.Row] = []
         var missing = false
         var stale = false
         var open = false
         let markets = Set(holdings.map { StockMarket(symbol: $0.symbol) })
         let windows = Dictionary(uniqueKeysWithValues: markets.map { ($0, $0.window(at: date)) })
+        let tradingDays = Dictionary(uniqueKeysWithValues: markets.compactMap { market in
+            market.tradingDay(at: date).map { (market, $0) }
+        })
         for (i, holding) in holdings.enumerated() {
             let basis = holding.unitCost * holding.quantity
             cost += basis
             let quote = quotes[holding.symbol]
-            let window = windows[StockMarket(symbol: holding.symbol)]!
+            let market = StockMarket(symbol: holding.symbol)
+            let window = windows[market]!
             open = open || window.phase == .open
             var gain: Decimal?
+            var dailyGain: Decimal?
             if let quote, let price = Decimal(string: quote.price, locale: Locale(identifier: "en_US_POSIX")),
                price > 0, !price.isNaN {
                 let markedValue = price * holding.quantity
                 value += markedValue
                 gain = markedValue - basis
+                if let day = quote.quoteDay, day == tradingDays[market],
+                   let close = quote.previousClose.flatMap({ Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) }),
+                   !close.isNaN, close > 0 {
+                    let reference = close * holding.quantity
+                    let change = markedValue - reference
+                    dailyGain = change
+                    dailyTotal += change
+                    previousValue += reference
+                    if let groupDay, groupDay != day { dailyComplete = false }
+                    groupDay = day
+                }
                 if !window.hasCurrentQuote(receivedAt: quote.receivedAt, now: date) { stale = true }
             } else {
                 missing = true
             }
+            if dailyGain == nil { dailyComplete = false }
             if (rowOffset..<(rowOffset + 2)).contains(i) {
                 // Bound UTF-8 and JSON escaping on the 2 KiB USB line.
                 let name = StockMonitor.preferredName(for: quote, lookup: companyNames[holding.symbol])
@@ -158,11 +184,13 @@ enum PortfolioValuation {
                                   name: name, nameBitmap: name.flatMap(StockMonitor.portfolioNameBitmap),
                                   market: String(holding.symbol.prefix(2)).uppercased(),
                                   pnl: amount(gain, signed: true), pct: rate(gain, basis),
-                                  dir: direction(gain)))
+                                  dir: direction(gain), dailyPnl: amount(dailyGain, signed: true),
+                                  dailyDir: direction(dailyGain)))
             }
         }
         // An unpriced holding must never silently turn a subtotal into the account total.
         let gain: Decimal? = missing ? nil : value - cost
+        let dailyGain = dailyComplete ? dailyTotal : nil
         let state: PortfolioPage.State
         if missing { state = .waiting }
         else if stale { state = .stale }
@@ -170,7 +198,9 @@ enum PortfolioValuation {
         return .init(state: state, currency: currency.rawValue, pnl: amount(gain, signed: true),
                      pct: rate(gain, cost), dir: direction(gain),
                      value: amount(missing ? nil : value), cost: amount(cost),
-                     rows: rows, page: index + 1, pages: count)
+                     rows: rows, page: index + 1, pages: count,
+                     dailyPnl: amount(dailyGain, signed: true), dailyPct: rate(dailyGain, previousValue),
+                     dailyDir: direction(dailyGain))
     }
 
     private static func direction(_ value: Decimal?) -> Int {

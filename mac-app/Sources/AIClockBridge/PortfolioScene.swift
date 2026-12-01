@@ -41,7 +41,7 @@ enum PortfolioScene {
     }
 
     static func draw(_ page: PortfolioPage, time: TimeInterval, changedAt: TimeInterval,
-                     reduceMotion: Bool = false) {
+                     dailyChangedAt: TimeInterval = -.infinity, reduceMotion: Bool = false) {
         box(0, 0, 240, 240, background)
         for (i, h) in [5, 9, 12].enumerated() {
             box(CGFloat(13 + i * 4), CGFloat(25 - h), 2, CGFloat(h), gold)
@@ -83,18 +83,31 @@ enum PortfolioScene {
             return
         }
         box(12, 118, 216, 1, line)
-        let flash = time - changedAt
-        if page.state == .live && !reduceMotion && flash >= 0 && flash < 0.64 {
-            let height: CGFloat = flash < 0.28 ? 28 : 12
-            box(13, 61 + (28 - height) / 2, 2, height, tone(page.dir))
-        }
-        label("浮动盈亏", x: 18, y: 42, width: 92, size: 11, color: muted)
-        box(183, 42, 39, 17, gold, radius: 4)
-        label(page.currency, x: 183, y: 43, width: 39, size: 11, color: background,
+        box(101, 9, 39, 17, gold, radius: 4)
+        label(page.currency, x: 101, y: 10, width: 39, size: 11, color: background,
               weight: .semibold, align: .center)
-        label(page.pnl, x: 18, y: 56, width: 202, size: 32, color: tone(page.dir), weight: .bold, numeric: true)
-        label("收益率", x: 19, y: 96, width: 39, size: 10, color: muted)
-        label(page.pct, x: 60, y: 93, width: 159, size: 14, color: tone(page.dir), weight: .medium, numeric: true)
+        box(120, 42, 1, 65, line)
+        let floatFlash = time - changedAt
+        if page.state == .live && !reduceMotion && floatFlash >= 0 && floatFlash < 0.6 {
+            let height: CGFloat = floatFlash < 0.28 ? 28 : 12
+            box(125, 61 + (28 - height) / 2, 2, height, tone(page.dir))
+        }
+        let dailyDirection = page.dailyPnl == nil || page.dailyPnl == "--" ? 0 : (page.dailyDir ?? 0)
+        let dailyFlash = time - dailyChangedAt
+        if page.state == .live && !reduceMotion && dailyFlash >= 0 && dailyFlash < 0.6 {
+            let height: CGFloat = dailyFlash < 0.28 ? 28 : 12
+            box(13, 61 + (28 - height) / 2, 2, height, tone(dailyDirection))
+        }
+        label("今日盈亏", x: 18, y: 42, width: 100, size: 11, color: muted)
+        label("浮动盈亏", x: 132, y: 42, width: 100, size: 11, color: muted)
+        label(page.dailyPnl ?? "--", x: 18, y: 57, width: 98, size: 20,
+              color: tone(dailyDirection), weight: .bold, numeric: true)
+        label(page.pnl, x: 132, y: 57, width: 98, size: 20,
+              color: tone(page.dir), weight: .bold, numeric: true)
+        label(page.dailyPct ?? "--", x: 18, y: 91, width: 98, size: 13,
+              color: tone(dailyDirection), weight: .medium, numeric: true)
+        label(page.pct, x: 132, y: 91, width: 98, size: 13,
+              color: tone(page.dir), weight: .medium, numeric: true)
         label("持仓市值", x: 12, y: 125, width: 100, size: 10, color: muted)
         label("持仓成本", x: 132, y: 125, width: 96, size: 10, color: muted)
         box(120, 128, 1, 26, line)
@@ -103,16 +116,20 @@ enum PortfolioScene {
         box(12, 164, 216, 1, line)
         let pageText = page.pages > 1 ? "持仓  \(page.page)/\(page.pages)" : "持仓"
         label(pageText, x: 12, y: 169, width: 78, size: 10, color: muted)
-        label("盈亏", x: 86, y: 169, width: 70, size: 10, color: muted, align: .right)
-        label("收益率", x: 163, y: 169, width: 65, size: 10, color: muted, align: .right)
+        label("当日", x: 86, y: 169, width: 70, size: 10, color: muted, align: .right)
+        label("浮动", x: 163, y: 169, width: 65, size: 10, color: muted, align: .right)
         for (i, row) in page.rows.prefix(2).enumerated() {
             let y = CGFloat(184 + 27 * i)
             box(12, y + 4, 3, 12, tone(row.dir), radius: 1)
             label(row.name ?? row.code, x: 20, y: y, width: 65, size: 13, color: ink, weight: .semibold)
             let detail = [row.market, row.name == nil ? nil : row.code].compactMap { $0 }.joined(separator: " ")
             label(detail, x: 20, y: y + 15, width: 73, size: 9, color: muted, numeric: true)
-            label(row.pnl, x: 87, y: y + 2, width: 69, size: 13, color: tone(row.dir), align: .right, numeric: true)
-            label(row.pct, x: 160, y: y + 2, width: 68, size: 12, color: tone(row.dir), align: .right, numeric: true)
+            label(row.dailyPnl ?? "--", x: 87, y: y + 2, width: 69, size: 13,
+                  color: tone(row.dailyPnl == nil || row.dailyPnl == "--" ? 0 : (row.dailyDir ?? 0)), align: .right, numeric: true)
+            label(row.pnl, x: 160, y: y, width: 68, size: 13,
+                  color: tone(row.dir), align: .right, numeric: true)
+            label(row.pct, x: 160, y: y + 15, width: 68, size: 9,
+                  color: tone(row.dir), align: .right, numeric: true)
         }
     }
 }

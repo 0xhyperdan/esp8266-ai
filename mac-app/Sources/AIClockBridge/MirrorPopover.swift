@@ -38,12 +38,19 @@ final class MirrorView: NSView {
     var portfolioMode = false
     var portfolioPage = PortfolioPage.empty {
         didSet {
-            if oldValue.currency == portfolioPage.currency && oldValue.pnl != portfolioPage.pnl {
-                portfolioChangedAt = ProcessInfo.processInfo.systemUptime
+            guard oldValue.currency == portfolioPage.currency,
+                  oldValue.state == .live, portfolioPage.state == .live else {
+                portfolioChangedAt = -.infinity
+                dailyChangedAt = -.infinity
+                return
             }
+            let now = ProcessInfo.processInfo.systemUptime
+            if oldValue.pnl != portfolioPage.pnl { portfolioChangedAt = now }
+            if oldValue.dailyPnl != portfolioPage.dailyPnl { dailyChangedAt = now }
         }
     }
     private var portfolioChangedAt = -Double.infinity
+    private var dailyChangedAt = -Double.infinity
     var weatherMode = false
     var weatherImage: NSImage?
     var salaryMode = false
@@ -99,7 +106,7 @@ final class MirrorView: NSView {
 
         if portfolioMode {
             PortfolioScene.draw(portfolioPage, time: ProcessInfo.processInfo.systemUptime,
-                                changedAt: portfolioChangedAt,
+                                changedAt: portfolioChangedAt, dailyChangedAt: dailyChangedAt,
                                 reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             ctx.restoreGState()
             return

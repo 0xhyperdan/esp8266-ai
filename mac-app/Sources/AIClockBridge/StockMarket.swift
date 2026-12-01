@@ -95,6 +95,14 @@ enum StockMarket: String, CaseIterable, Hashable {
         return calendar
     }
 
+    func tradingDay(at date: Date) -> Int? {
+        let calendar = exchangeCalendar
+        guard session(on: calendar.startOfDay(for: date), calendar: calendar) != nil else { return nil }
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
+        return year * 10000 + month * 100 + day
+    }
+
     private struct Session {
         let open: Date
         /// Nil for markets/days without a lunch break.

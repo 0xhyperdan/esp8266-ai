@@ -76,13 +76,17 @@ The firmware owns salary configuration, brightness persistence, weather animatio
 
 ## Device HTTP API
 
+Daily P&L uses the exchange-local quote date and sums (last price − previous close) × current quantity across every position in the currency group. The daily percentage uses the group's previous-close market value. Intraday trades, fees and cash movements are outside this estimate. A missing reference or a mismatched trading day suppresses the daily group total, while valid per-position estimates remain visible.
+
+Build firmware for public distribution from a clean checkout without `firmware/include/ota_secrets.h`. Personal OTA builds embed the configured device password, including in the compiled binary and ELF. Keep those builds and device backups local.
+
 Bridge-facing endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/status` | Minimal timestamp/music heartbeat |
 | GET | `/music`, `/stock`, `/weather` | Feature payloads |
-| GET | `/portfolio` | Current 240 × 240 account page with totals in one quote currency and up to two positions. Each row carries its ASCII code. Optional fields include the market prefix, company name, and a base64-encoded 64 × 16 monochrome name label. USB carries the same JSON in a `#PORTFOLIO` frame. |
+| GET | `/portfolio` | Current 240 × 240 account page with totals in one quote currency and up to two positions. Each row carries its ASCII code. Optional fields include the market prefix, company name, and a base64-encoded 64 × 16 monochrome name label. Optional `dailyPnl`, `dailyPct` and `dailyDir` provide the daily estimate. Rows include daily amount and direction. USB carries the same JSON in a `#PORTFOLIO` frame. |
 | GET | `/music/*.raw`, `/stock/names*.raw`, `/weather/*.raw`, `/printer/screen.raw` | RGB565/compressed assets |
 
 Device administration:

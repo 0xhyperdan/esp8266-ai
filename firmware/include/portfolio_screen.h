@@ -1,6 +1,8 @@
 #pragma once
 
 #include <ArduinoJson.h>
+#include <math.h>
+#include <stdlib.h>
 #include <TFT_eSPI.h>
 #include "base64_chunk.h"
 #include "img/ui_labels_zh.h"
@@ -12,24 +14,24 @@ enum class State { unlinked, empty, waiting, live, snapshot, stale };
 constexpr int nameWidth = 64, nameHeight = 16;
 
 struct Row {
-  char code[17], market[3], pnl[24], pct[24];
+  char code[17], market[3], pnl[24], pct[24], dailyPnl[24];
   uint8_t nameBits[nameWidth * nameHeight / 8];
   bool hasName;
-  int dir;
+  int dir, dailyDir;
 };
 
 struct Page {
   State state;
-  char currency[4], pnl[24], pct[24], value[24], cost[24];
-  int dir, number, pages, count;
+  char currency[4], pnl[24], pct[24], value[24], cost[24], dailyPnl[24], dailyPct[24];
+  int dir, dailyDir, number, pages, count;
   Row rows[2];
 };
 
 static Page current{}, drawn{};
 static bool invalidated = true;
 static bool dataChanged = false;
-static unsigned long lastPacketMs = 0, changedMs = 0;
-static int lastPulse = -1, lastFlash = -1;
+static unsigned long lastPacketMs = 0, changedMs = 0, dailyChangedMs = 0;
+static int lastPulse = -1, lastFlash = -1, lastDailyFlash = -1;
 
 inline void invalidate() { invalidated = true; }
 
@@ -62,10 +64,15 @@ inline bool ingest(const char *json, unsigned long now) {
       !readText(doc["currency"], next.currency) || !readText(doc["pnl"], next.pnl) ||
       !readText(doc["pct"], next.pct) || !readText(doc["value"], next.value) ||
       !readText(doc["cost"], next.cost)) return false;
+  if (!readText(doc["dailyPnl"], next.dailyPnl)) strcpy(next.dailyPnl, "--");
+  if (!readText(doc["dailyPct"], next.dailyPct)) strcpy(next.dailyPct, "--");
+  next.dailyDir = strcmp(next.dailyPnl, "--") ? (doc["dailyDir"] | 0) : 0;
   for (JsonObjectConst obj : rows) {
     Row &row = next.rows[next.count++];
     if (!readText(obj["code"], row.code) || !readText(obj["pnl"], row.pnl) ||
         !readText(obj["pct"], row.pct)) return false;
+    if (!readText(obj["dailyPnl"], row.dailyPnl)) strcpy(row.dailyPnl, "--");
+    row.dailyDir = strcmp(row.dailyPnl, "--") ? (obj["dailyDir"] | 0) : 0;
     readText(obj["market"], row.market);  // Optional on older bridges.
     const char *bitmap = obj["nameBitmap"] | "";
     size_t decoded = 0;
@@ -78,6 +85,10 @@ inline bool ingest(const char *json, unsigned long now) {
   if (current.state == State::live && next.state == State::live &&
       !strcmp(current.currency, next.currency) && strcmp(current.pnl, next.pnl)) {
     changedMs = now;
+  }
+  if (current.state == State::live && next.state == State::live &&
+      !strcmp(current.currency, next.currency) && strcmp(current.dailyPnl, next.dailyPnl)) {
+    dailyChangedMs = now;
   }
   if (memcmp(&current, &next, sizeof(Page))) {
     current = next;
@@ -106,27 +117,34 @@ inline void text(const char *s, int x, int y, int width, uint16_t fg, uint16_t b
   } else {
     char fitted[24];
     snprintf(fitted, sizeof(fitted), "%s", s);
-    size_t length = strlen(fitted);
-    while (length && tft.textWidth(fitted, font) > width) fitted[--length] = '\0';
-    tft.drawString(fitted, x, y, font);
+    char *end = nullptr;
+    const double number = strtod(s, &end);
+    if (end != s && isfinite(number) && (!*end ||
+        (end[1] == '\0' && strchr("KMBT%", *end)))) {
+      // Preserve sign and unit when compacting a large numeric amount.
+      // Three significant digits fit even when the exponent is large.
+      for (int precision = 2; precision >= 0; --precision) {
+        const char *format = *s == '+' ? "%+.*e%s" : "%.*e%s";
+        snprintf(fitted, sizeof(fitted), format, precision, number, end);
+        if (tft.textWidth(fitted, font) <= width) break;
+      }
+    }
+    if (tft.textWidth(fitted, font) <= width) tft.drawString(fitted, x, y, font);
+    else {
+      // For non-numeric text use the established bounded rendering.
+      size_t length = strlen(fitted);
+      while (length && tft.textWidth(fitted, font) > width) fitted[--length] = '\0';
+      tft.drawString(fitted, x, y, font);
+    }
   }
   tft.setTextDatum(TL_DATUM);
 }
 
-inline void paintPnl() {
-  constexpr int x = 18, width = 203;
-  tft.fillRect(x, 60, width, 34, bg);
-  tft.setTextSize(1);
-  tft.setFreeFont(&FreeSansBold18pt7b);
-  bool fits = tft.textWidth(current.pnl, 1) <= width;
-  if (fits) {
-    tft.setTextDatum(L_BASELINE);
-    tft.setTextColor(tone(current.dir));
-    tft.drawString(current.pnl, x, 87, 1);
-  }
-  tft.setFreeFont(nullptr);
-  tft.setTextDatum(TL_DATUM);
-  if (!fits) text(current.pnl, x, 62, width, tone(current.dir), bg, false, 4);
+// Amount and rate share a bounded column, with font fallback for large values.
+inline void paintSummary(const char *amount, const char *rate, int dir, int x) {
+  tft.fillRect(x, 57, 98, 55, bg);
+  text(amount, x, 59, 98, tone(dir), bg, false, 4);
+  text(rate, x, 91, 98, tone(dir), bg);
 }
 
 inline void logo(int x, int y, int scale, uint16_t color) {
@@ -155,15 +173,16 @@ inline void paintBase(State state) {
     return;
   }
   tft.drawFastHLine(12, 118, 216, rule);
-  tft.drawBitmap(18, 42, pf_pnl, PF_PNL_W, PF_PNL_H, muted);
-  tft.drawBitmap(19, 96, pf_rate, PF_RATE_W, PF_RATE_H, muted);
+  tft.drawBitmap(18, 42, pf_daily, PF_DAILY_W, PF_DAILY_H, muted);
+  tft.drawBitmap(132, 42, pf_pnl, PF_PNL_W, PF_PNL_H, muted);
+  tft.drawFastVLine(120, 42, 65, rule);
   tft.drawBitmap(12, 125, pf_value, PF_VALUE_W, PF_VALUE_H, muted);
   tft.drawBitmap(132, 125, pf_cost, PF_COST_W, PF_COST_H, muted);
   tft.drawFastVLine(120, 128, 26, rule);
   tft.drawFastHLine(12, 164, 216, rule);
   tft.drawBitmap(12, 169, pf_rows, PF_ROWS_W, PF_ROWS_H, muted);
-  tft.drawBitmap(156-PF_GAIN_W, 169, pf_gain, PF_GAIN_W, PF_GAIN_H, muted);
-  tft.drawBitmap(228-PF_RATE_W, 169, pf_rate, PF_RATE_W, PF_RATE_H, muted);
+  tft.drawBitmap(156-PF_TODAY_W, 169, pf_today, PF_TODAY_W, PF_TODAY_H, muted);
+  tft.drawBitmap(228-PF_FLOAT_W, 169, pf_float, PF_FLOAT_W, PF_FLOAT_H, muted);
 }
 
 inline void paintStatus(State state, int pulse, bool labelChanged) {
@@ -192,22 +211,25 @@ inline void draw(unsigned long now) {
   const int pulseCycle[] = {0, 1, 2, 1};
   int pulse = status == State::live ? pulseCycle[(now / 320) % 4] : 0;
   const unsigned long age = now - changedMs;
-  const int flash = status == State::live && changedMs && age < 640 ? (age < 280 ? 2 : 1) : 0;
-  if (!full && !dataChanged && drawn.state == status && pulse == lastPulse && flash == lastFlash) return;
+  const int flash = status == State::live && changedMs && age < 600 ? (age < 280 ? 2 : 1) : 0;
+  const unsigned long dailyAge = now - dailyChangedMs;
+  const int dailyFlash = status == State::live && dailyChangedMs && dailyAge < 600 ? (dailyAge < 280 ? 2 : 1) : 0;
+  if (!full && !dataChanged && drawn.state == status && pulse == lastPulse && flash == lastFlash && dailyFlash == lastDailyFlash) return;
   if (full) paintBase(status);
   if (full || drawn.state != status || pulse != lastPulse) paintStatus(status, pulse, full || drawn.state != status);
   lastPulse = pulse;
   if (hasAccount(status)) {
     if (full || strcmp(current.currency, drawn.currency)) {
-      tft.fillRoundRect(183, 42, 39, 17, 4, gold);
-      text(current.currency, 188, 42, 32, bg, gold);
+      tft.fillRoundRect(101, 9, 39, 17, 4, gold);
+      text(current.currency, 106, 9, 32, bg, gold);
     }
-    if (full || current.dir != drawn.dir || strcmp(current.pnl, drawn.pnl)) {
-      paintPnl();
+    if (full || current.dailyDir != drawn.dailyDir ||
+        strcmp(current.dailyPnl, drawn.dailyPnl) || strcmp(current.dailyPct, drawn.dailyPct)) {
+      paintSummary(current.dailyPnl, current.dailyPct, current.dailyDir, 18);
     }
-    if (full || current.dir != drawn.dir || strcmp(current.pct, drawn.pct)) {
-      tft.fillRect(60, 94, 150, 18, bg);
-      text(current.pct, 60, 94, 150, tone(current.dir), bg);
+    if (full || current.dir != drawn.dir ||
+        strcmp(current.pnl, drawn.pnl) || strcmp(current.pct, drawn.pct)) {
+      paintSummary(current.pnl, current.pct, current.dir, 132);
     }
     if (full || strcmp(current.value, drawn.value)) {
       tft.fillRect(12, 141, 104, 19, bg);
@@ -245,24 +267,33 @@ inline void draw(unsigned long now) {
                  row.hasName ? row.code : "");
         text(detail, 20, y + 16, 65, muted, bg, false, 1);
       }
-      if (newRow || row.dir != prior.dir || strcmp(row.pnl, prior.pnl)) {
+      if (newRow || row.dailyDir != prior.dailyDir || strcmp(row.dailyPnl, prior.dailyPnl)) {
         tft.fillRect(87, y + 2, 70, 17, bg);
-        text(row.pnl, 156, y + 2, 69, tone(row.dir), bg, true);
+        text(row.dailyPnl, 156, y + 2, 69, tone(row.dailyDir), bg, true);
       }
-      if (newRow || row.dir != prior.dir || strcmp(row.pct, prior.pct)) {
-        tft.fillRect(160, y + 2, 69, 17, bg);
-        text(row.pct, 228, y + 2, 68, tone(row.dir), bg, true);
+      if (newRow || row.dir != prior.dir || strcmp(row.pnl, prior.pnl) || strcmp(row.pct, prior.pct)) {
+        tft.fillRect(160, y, 69, 26, bg);
+        text(row.pnl, 228, y, 68, tone(row.dir), bg, true);
+        text(row.pct, 228, y + 16, 68, tone(row.dir), bg, true, 1);
       }
     }
     if (full || flash != lastFlash || current.dir != drawn.dir) {
-      tft.fillRect(13, 61, 2, 28, bg);
+      tft.fillRect(125, 61, 2, 28, bg);
       if (flash) {
         int height = flash == 2 ? 28 : 12;
-        tft.fillRect(13, 61 + (28 - height) / 2, 2, height, tone(current.dir));
+        tft.fillRect(125, 61 + (28 - height) / 2, 2, height, tone(current.dir));
+      }
+    }
+    if (full || dailyFlash != lastDailyFlash || current.dailyDir != drawn.dailyDir) {
+      tft.fillRect(13, 61, 2, 28, bg);
+      if (dailyFlash) {
+        int height = dailyFlash == 2 ? 28 : 12;
+        tft.fillRect(13, 61 + (28 - height) / 2, 2, height, tone(current.dailyDir));
       }
     }
   }
   lastFlash = flash;
+  lastDailyFlash = dailyFlash;
   if (full || dataChanged) drawn = current;
   drawn.state = status;
   invalidated = false;
