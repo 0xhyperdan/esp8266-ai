@@ -42,8 +42,7 @@ const char PRINTER_SETUP_PAGE[] PROGMEM = R"HTML(
 <!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>拓竹打印机设置</title>
-<style>body{font:16px system-ui;max-width:520px;margin:30px auto;padding:16px}label{display:block;margin:18px 0}input:not([type=checkbox]){display:block;box-sizing:border-box;width:100%;padding:10px;margin-top:8px}button{padding:10px 18px;margin:8px}#result{white-space:pre-wrap}</style>
-<h1>拓竹打印机 · LAN Direct</h1>
+<link rel="stylesheet" href="/device.css"><main class="single"><header><h1>拓竹打印机 · LAN Direct</h1></header><section>
 <p>仅监控状态，不控制打印。配置保存在此 ESP32-S3，关闭电脑后仍可使用。</p>
 <p>请仅在可信局域网配置：此管理页使用 HTTP；打印机连接使用 TLS，但拓竹 LAN 自签名证书无法验证身份。</p>
 <form id="settings">
@@ -52,8 +51,8 @@ const char PRINTER_SETUP_PAGE[] PROGMEM = R"HTML(
 <label>打印机序列号<input id="serial" required maxlength="32" autocomplete="off"></label>
 <label>LAN Access Code<input id="code" type="password" maxlength="64" autocomplete="new-password" placeholder="已配置时留空表示保留"></label>
 <label><input id="trust" type="checkbox"> 我信任此局域网，允许连接打印机的自签名 TLS 证书</label>
-<button>保存并显示打印机</button><button id="forget" type="button">清除打印机配置</button></form>
-<p id="result" role="status"></p><p><a href="/">返回设备管理</a></p>
+<div class="actions"><button>保存并显示打印机</button><button id="forget" class="danger" type="button">清除打印机配置</button></div></form>
+<p id="result" role="status"></p><p><a href="/">返回设备设置</a></p></section></main>
 <script>
 const el=id=>document.getElementById(id);let saving=false;
 async function send(body){

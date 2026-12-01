@@ -12,6 +12,9 @@ final class HTTPServer {
     private let postRoutes: [String: (Data) -> Data]
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "aiclock.http")
+    private static let headerEnd = Data("\r\n\r\n".utf8)
+    private static let maxHeaderBytes = 16 * 1024
+    private static let maxBodyBytes = 1_000_000
 
     /// Called (on the server queue) with (path, remoteIP) for every request.
     /// The ESP8266 polls /status constantly, so this is how the app learns
@@ -36,6 +39,14 @@ final class HTTPServer {
     }
 
     private func accept(_ conn: NWConnection) {
+        let deadline = DispatchWorkItem { [weak conn] in conn?.cancel() }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed: deadline.cancel()
+            default: break
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 10, execute: deadline)
         conn.start(queue: queue)
         receive(conn, buffer: Data())
     }
@@ -45,7 +56,8 @@ final class HTTPServer {
             guard let self = self else { return }
             var buf = buffer
             if let data = data { buf.append(data) }
-            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+            if let range = buf.range(of: Self.headerEnd) {
+                guard range.upperBound <= Self.maxHeaderBytes else { conn.cancel(); return }
                 let header = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
                 // NB: "\r\n" is a single grapheme cluster in Swift, so a
                 // Character-equality split on "\r"/"\n" never fires — use
@@ -57,23 +69,27 @@ final class HTTPServer {
                 let path = parts.count >= 2 ? String(parts[1]) : "/"
 
                 // POST bodies: wait until Content-Length bytes have arrived.
-                var contentLength = 0
+                var declaredLength: Int?
                 for line in headerLines {
                     let lower = line.lowercased()
                     if lower.hasPrefix("content-length:") {
-                        contentLength = Int(line.dropFirst("content-length:".count)
-                            .trimmingCharacters(in: .whitespaces)) ?? 0
+                        let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                              let length = Int(value), length <= Self.maxBodyBytes,
+                              declaredLength == nil || declaredLength == length else { conn.cancel(); return }
+                        declaredLength = length
                     }
                 }
+                let contentLength = method == "POST" ? (declaredLength ?? 0) : 0
                 let bodyAvailable = buf.count - range.upperBound
-                if method == "POST", bodyAvailable < contentLength, contentLength <= 1_000_000 {
+                if bodyAvailable < contentLength {
                     if isComplete || error != nil { conn.cancel() } else { self.receive(conn, buffer: buf) }
                     return
                 }
                 let bodyEnd = min(buf.count, range.upperBound + contentLength)
                 let requestBody = buf.subdata(in: range.upperBound..<bodyEnd)
                 self.respond(conn, method: method, path: path, requestBody: requestBody)
-            } else if isComplete || error != nil {
+            } else if buf.count >= Self.maxHeaderBytes || isComplete || error != nil {
                 conn.cancel()
             } else {
                 self.receive(conn, buffer: buf)
@@ -108,10 +124,14 @@ final class HTTPServer {
             statusLine = "404 Not Found"
             contentType = "text/plain"
         }
+        // The clock reads the account directly. Keep its financial data out
+        // of browser caches and cross-origin responses.
+        let responsePolicy = clean == "/portfolio"
+            ? "Cache-Control: no-store\r\n" : "Access-Control-Allow-Origin: *\r\n"
         let header = "HTTP/1.1 \(statusLine)\r\n"
             + "Content-Type: \(contentType)\r\n"
             + "Content-Length: \(body.count)\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
+            + responsePolicy
             + "Connection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)

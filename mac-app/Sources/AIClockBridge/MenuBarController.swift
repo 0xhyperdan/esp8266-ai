@@ -10,6 +10,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let featurePreferences: FeaturePreferences
     private let featureConfigurationChanged: () -> Void
     private let weatherMonitor: WeatherMonitor
+    private let stockMonitor: StockMonitor
+    private var portfolioWindow: PortfolioWindowController?
     private let controlMenu = NSMenu()
     private let mirrorPopover: MirrorPopoverController
 
@@ -35,6 +37,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.featurePreferences = featurePreferences
         self.featureConfigurationChanged = featureConfigurationChanged
         self.weatherMonitor = weatherMonitor
+        self.stockMonitor = stockMonitor
         self.mirrorPopover = MirrorPopoverController(nowPlaying: nowPlaying,
                                                      stockMonitor: stockMonitor,
                                                      weatherMonitor: weatherMonitor,
@@ -173,6 +176,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         featureSpecificItems["stock"] = stockItem
         menu.addItem(stockItem)
 
+        let portfolioItem = makeItem("股票账户与持仓…", #selector(openPortfolio))
+        featureSpecificItems["portfolio"] = portfolioItem
+        menu.addItem(portfolioItem)
+
         weatherLocationItem.target = self
         weatherLocationItem.action = #selector(configureWeatherLocation)
         featureSpecificItems["weather"] = weatherLocationItem
@@ -223,6 +230,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 self.modeItems["printer"]?.isHidden = !info.printer.supported
                 let showing = info.effective == "music" ? "音乐"
                     : info.effective == "stock" ? "股票"
+                    : info.effective == "portfolio" ? "持仓看板"
                     : info.effective == "weather"
                         ? "\u{5929}\u{6C14}\u{65F6}\u{949F}"
                     : info.effective == "printer" ? "打印机状态"
@@ -411,6 +419,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func setDisplayMode(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
+        if mode == "portfolio", latestDeviceInfo?.portfolioSupported == false {
+            Self.toast("小屏需要更新", "将设备固件更新到 1.2.0 后即可显示持仓。Mac 上可直接打开「股票账户与持仓」。")
+            return
+        }
         DeviceClient.setDisplayMode(mode) { [weak self] error in
             if let error = error {
                 Self.toast("切换失败", error.localizedDescription)
@@ -435,7 +447,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let info = latestDeviceInfo
         let alert = NSAlert()
         alert.messageText = "工资进账设置"
-        alert.informativeText = "按中国标准月工作日 21.75 天计算：月薪 ÷ 21.75 ÷ 每日净工作秒数。午休时暂停计薪。"
+        alert.informativeText = "按中国标准月工作日 21.75 天计算：月薪 ÷ 21.75 ÷ 每日净工作秒数。午休时暂停摸鱼。"
 
         let monthlyInput = NSTextField(string: String(format: "%.2f", info?.salaryMonthlyYuan ?? 0))
         let startInput = NSTextField(string: Self.salaryTimeText(info?.salaryStartMin ?? 9 * 60))
@@ -501,6 +513,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private static func salaryTimeText(_ minute: Int) -> String {
         String(format: "%02d:%02d", minute / 60, minute % 60)
+    }
+
+    @objc private func openPortfolio() {
+        if portfolioWindow == nil { portfolioWindow = PortfolioWindowController(monitor: stockMonitor) }
+        portfolioWindow?.present()
     }
 
     @objc private func setStockSymbols() {

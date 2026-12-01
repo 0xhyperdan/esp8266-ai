@@ -15,15 +15,19 @@
 #endif
 
 #include "config.h"
+#include "base64_chunk.h"
+#include "device_web_style.h"
 #include "hardware_features.h"
 #include "platform_compat.h"
 #include "printer_monitor.h"
 #include "img/ui_labels_zh.h"
+#include "img/muyu_frames.h"
 
 TFT_eSPI tft = TFT_eSPI();
 AIClockWebServer webServer(80);
 void drawBatteryIndicator();
 #include "printer_screen.h"
+#include "portfolio_screen.h"
 void fillPrinterInfo(JsonObject object);
 
 // Shared one-row scratch buffer for the music, weather and stock binary transports.
@@ -40,7 +44,8 @@ enum DisplayMode {
   MODE_STOCK,
   MODE_WEATHER,
   MODE_SALARY,
-  MODE_PRINTER
+  MODE_PRINTER,
+  MODE_PORTFOLIO
 };
 DisplayMode displayMode = MODE_WEATHER;
 DisplayMode effectiveMode();
@@ -102,6 +107,8 @@ String stockLastVal[MAX_STOCKS];  // value line (price + pct)
 int ringLastPct = -1000;
 String pctText(float pct) { return pct >= 0 ? String((int)pct) + "%" : "-"; }
 unsigned long lastStockPollMs = 0;
+const unsigned long PORTFOLIO_POLL_MS = 1000;
+unsigned long lastPortfolioPollMs = 0;
 // CJK names come as bridge-rendered RGB565 strips (GET /stock/names-v2.raw, one
 // 156x16 strip per row) - names_rev says when to re-fetch. -1 = not drawn.
 const int STOCK_NAME_W = 156, STOCK_NAME_H = 16;
@@ -434,6 +441,16 @@ int parseSalaryTime(const String &value) {
   return hour * 60 + minute;
 }
 
+bool salaryIsWorking(unsigned long localEpoch) {
+  if (localEpoch == 0) return false;
+  int weekday = salaryWeekday(localEpoch);
+  int minute = (int)((localEpoch % 86400UL) / 60UL);
+  return weekday != 0 && weekday != 6 &&
+         minute >= salaryConfig.startMin && minute < salaryConfig.endMin &&
+         (salaryConfig.lunchStartMin == salaryConfig.lunchEndMin ||
+          minute < salaryConfig.lunchStartMin || minute >= salaryConfig.lunchEndMin);
+}
+
 String salaryStatusText(unsigned long localEpoch) {
   if (salaryConfig.monthlyFen <= 0) return "CONFIGURE SALARY";
   if (localEpoch == 0) return "WAITING FOR CLOCK";
@@ -455,13 +472,9 @@ double salaryRatePerSecond() {
          (SALARY_MONTHLY_WORKDAYS * salaryDailyWorkSeconds());
 }
 
-// Poster-style palette for the salary page: pure-black sky, gold coins and a
-// gold progress bar, matching the 每秒进账 reference design.
+// High-contrast colors for the salary page.
 const uint16_t SALARY_BG = 0x0000;        // TFT_BLACK sky
 const uint16_t SALARY_GOLD = 0xFE69;      // #FFCF4D big number / bar fill
-const uint16_t SALARY_GOLD_MID = 0xF5C7;  // #F5B93E coin face
-const uint16_t SALARY_GOLD_DIM = 0xCCA3;  // #C8971F coin rim / inner ring
-const uint16_t SALARY_COIN_MARK = 0x8AC2; // #8A5A14 ¥ strokes
 const uint16_t SALARY_MUTED = 0x9516;     // #97A0B5 grey-blue captions
 const uint16_t SALARY_TRACK = 0x29AA;     // #2C3550 bar track
 const uint16_t SALARY_SPARK = 0x6AC5;     // #6B5A2A dim gold sparkle dots
@@ -486,49 +499,43 @@ void drawSalaryLabel(const uint8_t *bits, int width, int height, int x, int y,
   }
 }
 
-// Gold coin: dark rim, bright face, inner ring, and a thick ¥ on the big one.
-void drawSalaryCoin(int cx, int cy, int r, bool withMark) {
-  tft.fillCircle(cx, cy, r, SALARY_GOLD_DIM);
-  tft.fillCircle(cx, cy, r - 3, SALARY_GOLD);
-  if (withMark) {
-    tft.drawCircle(cx, cy, (int)(r * 0.70), SALARY_GOLD_DIM);
-    const uint16_t c = SALARY_COIN_MARK;
-    const int half = (int)(r * 0.38), top = cy - (int)(r * 0.44);
-    const int mid = cy - (int)(r * 0.10), bot = cy + (int)(r * 0.46);
-    const int barHalf = (int)(r * 0.34);
-    for (int o = 0; o < 2; o++) { // 2px-thick diagonals meeting at the stem
-      tft.drawLine(cx - half, top + o, cx, mid + o, c);
-      tft.drawLine(cx + half, top + o, cx, mid + o, c);
-      tft.drawLine(cx - 1 + o, mid, cx - 1 + o, bot, c); // stem
+int salaryMuyuFrame = -1;
+
+void blitMuyuRegion(const uint8_t *pixels, int x, int y, int width, int height) {
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      const uint8_t index = pgm_read_byte(pixels++);
+      rowBuf[col] = pgm_read_word(&Muyu::palette[index]);
     }
-    tft.fillRect(cx - barHalf, cy + (int)(r * 0.08), barHalf * 2, 2, c);
-    tft.fillRect(cx - barHalf, cy + (int)(r * 0.26), barHalf * 2, 2, c);
+    tft.pushImage(x, y + row, width, 1, rowBuf);
   }
+}
+
+void drawSalaryMuyu(int frame) {
+  const int x = SCREEN_CX - Muyu::width / 2, y = 94 - Muyu::height;
+  if (salaryMuyuFrame < 0) {
+    blitMuyuRegion(Muyu::rest, x, y, Muyu::width, Muyu::height);
+    salaryMuyuFrame = 0;
+  }
+  if (frame == salaryMuyuFrame) return;
+  const uint8_t *patch = Muyu::patches + frame * Muyu::patchW * Muyu::patchH;
+  blitMuyuRegion(patch, x + Muyu::patchX, y + Muyu::patchY, Muyu::patchW, Muyu::patchH);
+  salaryMuyuFrame = frame;
 }
 
 void drawSalaryChrome() {
   tft.fillScreen(SALARY_BG);
   ringLastPct = -1000;
-  tft.setTextDatum(TL_DATUM);
 
   // dim sparkle dots scattered around the bands the dynamic strips never touch
-  const int16_t sparks[][2] = {{14, 20},  {52, 6},   {190, 8},  {226, 26},
+  const int16_t sparks[][2] = {{14, 20},  {42, 6},   {198, 8},  {226, 39},
                                {8, 92},   {232, 96}, {6, 162},  {234, 166},
                                {118, 236}, {64, 234}, {178, 234}};
   for (auto &xy : sparks) tft.fillRect(xy[0], xy[1], 2, 2, SALARY_SPARK);
 
-  // small floating coins; kept clear of every dynamic strip's worst case
-  drawSalaryCoin(24, 58, 8, false);
-  drawSalaryCoin(214, 52, 6, false);
-  drawSalaryCoin(10, 122, 6, false);
-  drawSalaryCoin(230, 130, 5, false);
-  drawSalaryCoin(26, 224, 7, false);
-  drawSalaryCoin(213, 222, 8, false);
-
-  // hero coin + title
-  drawSalaryCoin(SCREEN_CX, 64, 30, true);
-  drawSalaryLabel(salary_title_bits, SALARY_TITLE_W, SALARY_TITLE_H,
-                  SCREEN_CX - SALARY_TITLE_W / 2, 8, TFT_WHITE, SALARY_BG);
+  salaryMuyuFrame = -1;
+  if (HardwareFeatures::battery().present) drawBatteryIndicator();
+  tft.setTextDatum(TL_DATUM);
 
   // rate caption (static per config): 每秒 +0.0142 元
   const String rateAscii = salaryConfig.monthlyFen > 0
@@ -576,6 +583,9 @@ void drawSalaryScreen() {
   const String status = salaryStatusText(localEpoch);
 
   if (!salaryChromeDrawn) drawSalaryChrome();
+  const int pose = (millis() % 1000UL) / 45UL;
+  const int frame = salaryIsWorking(localEpoch) && pose < Muyu::frames ? pose : 0;
+  if (frame != salaryMuyuFrame) drawSalaryMuyu(frame);
 
   if (earnedText != salaryLastEarned) {
     salaryLastEarned = earnedText;
@@ -667,7 +677,10 @@ void drawSquareRing(float pct, uint16_t color) {
 
 void drawBatteryIndicator() {
   const HardwareFeatures::BatteryState &battery = HardwareFeatures::battery();
-  const int areaX = 174, areaY = 18, areaW = 54, areaH = 15;
+  const bool besideMuyu = effectiveMode() == MODE_SALARY;
+  const int areaX = besideMuyu ? SCREEN_CX + Muyu::width / 2 : 174;
+  const int areaW = besideMuyu ? SCREEN_W - areaX : 54;
+  const int areaY = 18, areaH = 15;
   tft.fillRect(areaX, areaY, areaW, areaH, TFT_BLACK);
   if (!battery.supported || !battery.present) return;
 
@@ -676,9 +689,9 @@ void drawBatteryIndicator() {
                                                : TFT_LIGHTGREY;
   tft.setTextDatum(TR_DATUM);
   tft.setTextColor(color, TFT_BLACK);
-  tft.drawString(String(battery.level) + "%", 203, areaY + 3, 1);
-
-  const int batteryX = 208, batteryY = areaY + 2, batteryW = 17, batteryH = 10;
+  const int batteryX = areaX + areaW - 20, batteryY = areaY + 2, batteryW = 17, batteryH = 10;
+  const int textRight = batteryX - (besideMuyu ? 2 : 5);
+  tft.drawString(String(battery.level) + "%", textRight, areaY + 3, 1);
   tft.drawRect(batteryX, batteryY, batteryW, batteryH, color);
   tft.fillRect(batteryX + batteryW, batteryY + 3, 2, 4, color);
   const int fillWidth = max(1, (batteryW - 4) * battery.level / 100);
@@ -695,6 +708,7 @@ void applyScreenRotation(uint8_t rotation) {
   stockChromeDrawn = false;
   stockDirty = true;
   stockNamesDrawnRev = -1;
+  PortfolioScreen::invalidate();
   weatherChromeDrawn = false;
   weatherScreenDrawnRev = -1;
   weatherLastSecond = -1;
@@ -705,6 +719,8 @@ void applyScreenRotation(uint8_t rotation) {
     lastMusicPollMs = 0;
   } else if (mode == MODE_STOCK) {
     lastStockPollMs = 0;
+  } else if (mode == MODE_PORTFOLIO) {
+    lastPortfolioPollMs = millis() - PORTFOLIO_POLL_MS;
   } else if (mode == MODE_WEATHER) {
     lastWeatherPollMs = 0;
   } else if (mode == MODE_SALARY) {
@@ -1266,6 +1282,19 @@ void pollStock() {
   http.end();
 }
 
+void pollPortfolio() {
+  if (WiFi.status() != WL_CONNECTED || !bridgeHost.length()) return;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(BRIDGE_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, "http://" + bridgeHost + "/portfolio")) return;
+  if (http.GET() == HTTP_CODE_OK) {
+    String body = http.getString();
+    PortfolioScreen::ingest(body.c_str(), millis());
+  }
+  http.end();
+}
+
 // 54px per row: grey name on the top left, code on the top right, big font-4
 // price (white) on the left, and change% on the right - red rising / green
 // falling (CN convention).
@@ -1714,41 +1743,6 @@ void maybeRefreshPrinterFrame(unsigned long nowMs) {
     }
   }
 #endif
-}
-
-int base64Value(char ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '+') return 62;
-  if (ch == '/') return 63;
-  return -1;
-}
-
-bool decodeBase64Chunk(const char *input, size_t length, uint8_t *output, size_t capacity,
-                       size_t &outputLength) {
-  outputLength = 0;
-  if (length == 0 || length % 4 != 0) return false;
-  for (size_t i = 0; i < length; i += 4) {
-    int a = base64Value(input[i]);
-    int b = base64Value(input[i + 1]);
-    int c = input[i + 2] == '=' ? -2 : base64Value(input[i + 2]);
-    int d = input[i + 3] == '=' ? -2 : base64Value(input[i + 3]);
-    if (a < 0 || b < 0 || c == -1 || d == -1 || (c == -2 && d != -2) ||
-        ((c == -2 || d == -2) && i + 4 != length)) {
-      return false;
-    }
-
-    size_t bytes = c == -2 ? 1 : (d == -2 ? 2 : 3);
-    if (outputLength + bytes > capacity) return false;
-    uint32_t value = ((uint32_t)a << 18) | ((uint32_t)b << 12);
-    if (c >= 0) value |= (uint32_t)c << 6;
-    if (d >= 0) value |= (uint32_t)d;
-    output[outputLength++] = (uint8_t)(value >> 16);
-    if (bytes > 1) output[outputLength++] = (uint8_t)(value >> 8);
-    if (bytes > 2) output[outputLength++] = (uint8_t)value;
-  }
-  return true;
 }
 
 bool flushSerialWeatherFileBuffer() {
@@ -2260,6 +2254,10 @@ void handleSerialFrame(char *line) {
     handleStockPayload(String(line + 7));
     return;
   }
+  if (!strncmp(line, "#PORTFOLIO ", 11)) {
+    PortfolioScreen::ingest(line + 11, millis());
+    return;
+  }
   if (!strncmp(line, "#WEATHER ", 9)) {
     handleWeatherPayload(String(line + 9));
     return;
@@ -2300,6 +2298,7 @@ void handleSerialFrame(char *line) {
       }
       else if (m == "music") displayMode = MODE_MUSIC;
       else if (m == "stock") displayMode = MODE_STOCK;
+      else if (m == "portfolio") displayMode = MODE_PORTFOLIO;
       else if (m == "weather") displayMode = MODE_WEATHER;
       else if (m == "salary") displayMode = MODE_SALARY;
       else if (m == "printer" && PrinterMonitor::snapshot().supported)
@@ -2348,6 +2347,7 @@ void pumpSerial() {
 String htmlEscape(const String &s) {
   String out = s;
   out.replace("&", "&amp;");
+  out.replace("'", "&#39;");
   out.replace("<", "&lt;");
   out.replace(">", "&gt;");
   out.replace("\"", "&quot;");
@@ -2355,76 +2355,64 @@ String htmlEscape(const String &s) {
 }
 
 void handleRoot() {
-  String age = everPolled ? String((millis() - lastSuccessMs) / 1000) + "s ago" : "never";
   String html;
-  html.reserve(4608);
-  html += "<!DOCTYPE html><html><head><meta charset='utf-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<title>AI Clock 设置</title>";
-  html += "<style>body{font-family:-apple-system,sans-serif;max-width:480px;margin:24px "
-          "auto;padding:0 16px;color:#222} h1{font-size:20px} label{display:block;margin-top:16px;font-weight:600}"
-          "input{width:100%;box-sizing:border-box;padding:8px;font-size:16px;margin-top:4px}"
-          "button{margin-top:16px;padding:10px 20px;font-size:16px;background:#2563eb;color:#fff;"
-          "border:none;border-radius:6px}"
-          "table{margin-top:20px;border-collapse:collapse;width:100%}"
-          "td{padding:4px 8px;border-bottom:1px solid #eee;font-size:14px}"
-          ".dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}"
-          "</style></head><body>";
-  html += "<h1>AI Clock 设置</h1>";
-#if defined(ESP32)
-  if (PrinterMonitor::snapshot().supported)
-    html += "<p><a href='/printer'>拓竹打印机设置（LAN Direct）</a></p>";
-#endif
-
-  html += "<form method='POST' action='/save'>";
-  html += "<label>Bridge host (ip:port)</label>";
-  html += "<input name='bridge' value='" + htmlEscape(bridgeHost) + "' placeholder='192.168.1.181:8765'>";
-  html += "<button type='submit'>保存</button>";
-  html += "</form>";
-
-  // Backlight brightness slider: applies live on release (PWM, persisted).
-  html += "<h2 style='font-size:16px;margin-top:28px'>屏幕亮度</h2>";
-  html += "<input type='range' min='0' max='100' value='" + String(brightness) + "' id='bri' "
-          "oninput=\"document.getElementById('briv').textContent=this.value+'%'\" "
-          "onchange=\"fetch('/api/brightness',{method:'POST',headers:{'Content-Type':"
-          "'application/x-www-form-urlencoded'},body:'level='+this.value})\">";
-  html += "<div style='font-size:13px;color:#555'>当前：<span id='briv'>" + String(brightness) +
-          "%</span>（0 = 熄屏，设置立即生效并记住）</div>";
-
-  html += "<h2 style='font-size:16px;margin-top:28px'>薪资时钟</h2>";
-  html += "<p style='font-size:13px;color:#555'>按中国标准月工作日 21.75 天计算，午休不计薪。保存后立即切换到薪资页面。</p>";
-  html += "<form method='POST' action='/api/salary'>";
-  html += "<input type='hidden' name='return' value='1'>";
-  html += "<label>月薪（元）</label><input type='number' step='0.01' min='0' max='10000000' name='monthly_yuan' value='" +
-          String(salaryConfig.monthlyFen / 100.0, 2) + "'>";
-  html += "<label>上班时间</label><input type='time' name='start_min' value='" +
-          salaryTimeInput(salaryConfig.startMin) + "'>";
-  html += "<label>下班时间</label><input type='time' name='end_min' value='" +
-          salaryTimeInput(salaryConfig.endMin) + "'>";
-  html += "<label>午休开始</label><input type='time' name='lunch_start_min' value='" +
-          salaryTimeInput(salaryConfig.lunchStartMin) + "'>";
-  html += "<label>午休结束</label><input type='time' name='lunch_end_min' value='" +
-          salaryTimeInput(salaryConfig.lunchEndMin) + "'>";
-  html += "<button type='submit'>保存薪资设置</button></form>";
-
-  html += "<table>";
-  html += "<tr><td>WiFi SSID</td><td>" + htmlEscape(WiFi.SSID()) + "</td></tr>";
-  html += "<tr><td>设备 IP</td><td>" + WiFi.localIP().toString() + "</td></tr>";
-  html += "<tr><td>上次桥接更新</td><td>" + age + "</td></tr>";
-  html += "</table>";
-
+  html.reserve(4096);
+  html += F("<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>AI Clock 设置</title><link rel='stylesheet' href='/device.css'>"
+            "<main><header><h1>AI Clock 设置</h1><small>固件 " FW_VERSION "</small></header>"
+            "<div class='layout'><div class='column'><section><h2>桥接连接</h2>"
+            "<form method='post' action='/save'><label>电脑地址和端口"
+            "<input name='bridge' autocapitalize='off' spellcheck='false' placeholder='192.168.1.10:8765' value='");
+  html += htmlEscape(bridgeHost);
+  html += F("'></label><button type='submit'>保存地址</button></form></section>"
+            "<section><div class='line'><h2><label for='bri'>屏幕亮度</label></h2>"
+            "<output id='briv' for='bri'>");
+  html += String(brightness);
+  html += F("%</output></div><input type='range' min='0' max='100' id='bri' value='");
+  html += String(brightness);
+  html += F("'><p>松开后保存，0% 可熄屏。</p><div role='status' id='feedback'></div></section></div>"
+            "<section><h2>薪资时钟</h2><p>按每月 21.75 个工作日计算，午休暂停。保存后切换到薪资页。</p>"
+            "<form method='post' action='/api/salary'><input type='hidden' name='return' value='1'>"
+            "<label>月薪（元）<input type='number' step='0.01' min='0' max='10000000' name='monthly_yuan' value='");
+  html += String(salaryConfig.monthlyFen / 100.0, 2);
+  html += F("'></label><div class='times'>");
+  auto timeField = [&](const char *label, const char *name, int minutes) {
+    html += F("<label>"); html += label;
+    html += F("<input type='time' name='"); html += name;
+    html += F("' value='"); html += salaryTimeInput(minutes);
+    html += F("'></label>");
+  };
+  timeField("上班时间", "start_min", salaryConfig.startMin);
+  timeField("下班时间", "end_min", salaryConfig.endMin);
+  timeField("午休开始", "lunch_start_min", salaryConfig.lunchStartMin);
+  timeField("午休结束", "lunch_end_min", salaryConfig.lunchEndMin);
+  html += F("</div><button type='submit'>保存薪资设置</button></form></section></div>"
+            "<section class='details'><h2>设备信息</h2><dl><div><dt>Wi-Fi 名称</dt><dd>");
+  html += htmlEscape(WiFi.SSID());
+  html += F("</dd></div><div><dt>设备 IP</dt><dd>");
+  html += WiFi.localIP().toString();
+  html += F("</dd></div><div><dt>上次桥接更新</dt><dd>");
+  if (everPolled) { html += String((millis() - lastSuccessMs) / 1000); html += F(" 秒前"); }
+  else html += F("尚未连接");
+  html += F("</dd></div></dl><div class='actions'>");
 #if AICLOCK_OTA_AVAILABLE
-  html += "<h2 style='font-size:16px;margin-top:28px'>Firmware update</h2>";
-  html += "<p><a href='/update'>Open password-protected update page</a></p>";
+  html += F("<a href='/update'>更新固件</a>");
 #endif
-
-  html += "<form method='POST' action='/reset-wifi' onsubmit=\"return confirm('清除 WiFi "
-          "设置并重启？设备会开启配网热点。');\">";
-  html += "<button type='submit' style='background:#dc2626'>重置 WiFi</button>";
-  html += "</form>";
-
-  html += "</body></html>";
-  webServer.send(200, "text/html", html);
+#if defined(ESP32)
+  if (PrinterMonitor::snapshot().supported) html += F("<a href='/printer'>打印机设置</a>");
+#endif
+  html += F(R"HTML(<form method="post" action="/reset-wifi" onsubmit="return confirm('清除 Wi-Fi 设置并重启？设备会开启配网热点。')"><button class="danger" type="submit">重置 Wi-Fi</button></form></div></section></main>
+<script>
+const slider=document.getElementById('bri'),value=document.getElementById('briv'),feedback=document.getElementById('feedback');
+let saved=slider.value;
+slider.oninput=()=>{value.textContent=slider.value+'%';feedback.textContent=''};
+slider.onchange=async()=>{slider.disabled=true;const abort=new AbortController(),deadline=setTimeout(()=>abort.abort(),6000);
+try{const r=await fetch('/api/brightness',{method:'POST',body:new URLSearchParams({level:slider.value}),signal:abort.signal});if(!r.ok)throw Error();saved=slider.value}
+catch{slider.value=saved;value.textContent=saved+'%';feedback.textContent='亮度保存失败，请重试。'}
+finally{clearTimeout(deadline);slider.disabled=false}};
+</script></html>)HTML");
+  webServer.send(200, "text/html; charset=utf-8", html);
 }
 
 void handleSave() {
@@ -2443,6 +2431,7 @@ const char *displayModeName(DisplayMode m) {
   if (m == MODE_PRINTER) return "printer";
   if (m == MODE_MUSIC) return "music";
   if (m == MODE_STOCK) return "stock";
+  if (m == MODE_PORTFOLIO) return "portfolio";
   if (m == MODE_WEATHER) return "weather";
   if (m == MODE_SALARY) return "salary";
   return "weather";
@@ -2450,6 +2439,7 @@ const char *displayModeName(DisplayMode m) {
 
 void fillDeviceInfo(JsonDocument &doc) {
   fillPrinterInfo(doc["printer"].to<JsonObject>());
+  PortfolioScreen::fillInfo(doc["portfolio"].to<JsonObject>());
   doc["name"] = "aiclock";
   doc["board"] = AICLOCK_BOARD_ID;
   doc["transport"] = AICLOCK_WIRED_ONLY ? "usb" : "hybrid";
@@ -2487,6 +2477,7 @@ void fillDeviceInfo(JsonDocument &doc) {
       ? 0 : salaryUtcEpoch + 8UL * 3600UL;
   const long salaryElapsed = salaryElapsedWorkSeconds(salaryLocalEpoch);
   JsonObject salary = doc["salary"].to<JsonObject>();
+  salary["working"] = salaryIsWorking(salaryLocalEpoch);
   salary["monthly_fen"] = salaryConfig.monthlyFen;
   salary["start_min"] = salaryConfig.startMin;
   salary["end_min"] = salaryConfig.endMin;
@@ -2524,6 +2515,7 @@ void handleApiDisplay() {
   }
   else if (mode == "music") displayMode = MODE_MUSIC;
   else if (mode == "stock") displayMode = MODE_STOCK;
+  else if (mode == "portfolio") displayMode = MODE_PORTFOLIO;
   else if (mode == "weather") displayMode = MODE_WEATHER;
   else if (mode == "salary") displayMode = MODE_SALARY;
   else if (mode == "printer" && PrinterMonitor::snapshot().supported)
@@ -2531,7 +2523,7 @@ void handleApiDisplay() {
   else {
     webServer.send(
         400, "text/plain",
-        "mode must be weather|music|stock|salary|printer");
+        "mode must be weather|music|stock|portfolio|salary|printer");
     return;
   }
   Serial.printf("[api] display mode = %s\n", mode.c_str());
@@ -2643,16 +2635,13 @@ unsigned long otaRestartRequestedMs = 0;
 String otaUploadError;
 
 const char OTA_UPDATE_PAGE[] PROGMEM = R"HTML(
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Clock Firmware Update</title>
-<style>body{font-family:-apple-system,sans-serif;max-width:480px;margin:32px auto;padding:0 16px}
-input,button{display:block;margin-top:16px;font-size:16px}button{padding:10px 18px}</style>
-</head><body><h1>Firmware Update</h1>
-<p>Upload a firmware.bin built for this device. Device settings are preserved.</p>
-<form method="POST" action="/update" enctype="multipart/form-data">
-<input type="file" name="firmware" accept=".bin,application/octet-stream" required>
-<button type="submit">Upload and restart</button></form></body></html>
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>更新固件 · AI Clock</title>
+<link rel="stylesheet" href="/device.css"><main class="single"><header><h1>更新固件</h1></header>
+<section><p>请选择为这台设备编译的 .bin 文件。更新后会重启，设备设置会保留。</p>
+<form method="post" action="/update" enctype="multipart/form-data">
+<label>固件文件<input type="file" name="firmware" accept=".bin,application/octet-stream" required></label>
+<div class="actions"><button type="submit">上传并重启</button><a href="/">返回设备设置</a></div></form></section></main></html>
 )HTML";
 
 bool authenticateOtaRequest() {
@@ -2720,6 +2709,9 @@ void handleOtaUploadDone() {
 void setupWebServer() {
   registerPrinterRoutes();
   webServer.on("/", HTTP_GET, handleRoot);
+  webServer.on("/device.css", HTTP_GET, []() {
+    webServer.send_P(200, "text/css; charset=utf-8", DEVICE_WEB_STYLE);
+  });
   webServer.on("/save", HTTP_POST, handleSave);
   webServer.on("/reset-wifi", HTTP_POST, handleResetWifi);
   webServer.on("/api/info", HTTP_GET, handleApiInfo);
@@ -2860,6 +2852,9 @@ void loop() {
     } else if (eff == MODE_STOCK) {
       stockChromeDrawn = false;
       lastStockPollMs = 0;
+    } else if (eff == MODE_PORTFOLIO) {
+      PortfolioScreen::invalidate();
+      lastPortfolioPollMs = nowMs - PORTFOLIO_POLL_MS;
     } else if (eff == MODE_WEATHER) {
       weatherChromeDrawn = false;
       weatherScreenDrawnRev = -1;
@@ -2888,6 +2883,12 @@ void loop() {
       if (!wiredActive()) pollStock();
     }
     if (!stockChromeDrawn || stockDirty) drawStockScreen();
+  } else if (eff == MODE_PORTFOLIO) {
+    if (!wiredActive() && nowMs - lastPortfolioPollMs >= PORTFOLIO_POLL_MS) {
+      lastPortfolioPollMs = nowMs;
+      pollPortfolio();
+    }
+    PortfolioScreen::draw(millis());
   } else if (eff == MODE_WEATHER) {
     // USB weather assets reuse rowBuf while they are decoded. Keep every
     // other renderer away from that buffer until the transfer is committed.

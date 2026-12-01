@@ -69,6 +69,7 @@ final class WeatherMonitor {
     private var locationRequestGeneration = 0
     private var timer: Timer?
     private var tasks: [URLSessionDataTask] = []
+    private var fetchGeneration = 0
     private var cachedScreenRevision = -1
     private var cachedRGB565 = Data()
     private var cachedRLE565 = Data()
@@ -105,6 +106,7 @@ final class WeatherMonitor {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        fetchGeneration += 1
         timer?.invalidate()
         timer = nil
         tasks.forEach { $0.cancel() }
@@ -372,6 +374,8 @@ final class WeatherMonitor {
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
 
+        fetchGeneration += 1
+        let generation = fetchGeneration
         let group = DispatchGroup()
         let resultLock = NSLock()
         var weather: WeatherValues?
@@ -405,7 +409,8 @@ final class WeatherMonitor {
         weatherTask.resume()
         airTask.resume()
         group.notify(queue: .main) { [weak self] in
-            guard let self, self.isRunning else { return }
+            guard let self, self.isRunning, self.fetchGeneration == generation else { return }
+            self.tasks.removeAll()
             resultLock.lock()
             let fetchedWeather = weather
             let fetchedAirQuality = airQuality
@@ -457,8 +462,9 @@ final class WeatherMonitor {
 
     private func apply(location: WeatherLocation) {
         lock.lock()
-        current.city = location.city
-        current.timeZoneIdentifier = location.timeZoneIdentifier
+        if current.city != location.city || current.timeZoneIdentifier != location.timeZoneIdentifier {
+            current = Snapshot(city: location.city, timeZoneIdentifier: location.timeZoneIdentifier)
+        }
         revision += 1
         cachedScreenRevision = -1
         lock.unlock()

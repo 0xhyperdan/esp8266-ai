@@ -21,6 +21,9 @@ struct DisplayModeDescriptor: Equatable {
         DisplayModeDescriptor(mode: "stock", menuTitle: "\u{80A1}\u{7968}\u{884C}\u{60C5}",
                               segmentTitle: "\u{80A1}\u{7968}", preferredWidth: 36,
                               isConfigurable: true),
+        DisplayModeDescriptor(mode: "portfolio", menuTitle: "持仓看板",
+                              segmentTitle: "持仓", preferredWidth: 36,
+                              isConfigurable: true),
         DisplayModeDescriptor(mode: "salary", menuTitle: "\u{85AA}\u{8D44}\u{65F6}\u{949F}",
                               segmentTitle: "\u{85AA}\u{8D44}", preferredWidth: 42,
                               isConfigurable: true),
@@ -50,7 +53,7 @@ final class FeaturePreferences {
     static let shared = FeaturePreferences()
     static let storageKey = "enabledOptionalDisplayModes"
     static let catalogVersionKey = "optionalDisplayModeCatalogVersion"
-    static let currentCatalogVersion = 7
+    static let currentCatalogVersion = 8
 
     private let defaults: UserDefaults
 
@@ -64,7 +67,10 @@ final class FeaturePreferences {
                 defaults.set(Self.currentCatalogVersion, forKey: Self.catalogVersionKey)
                 return DisplayModeDescriptor.configurable.map(\.mode)
             }
-            let enabled = Set(stored)
+            var enabled = Set(stored)
+            if defaults.integer(forKey: Self.catalogVersionKey) < 8 && enabled.contains("stock") {
+                enabled.insert("portfolio")
+            }
             let normalized = DisplayModeDescriptor.configurable.map(\.mode).filter(enabled.contains)
             if defaults.integer(forKey: Self.catalogVersionKey) < Self.currentCatalogVersion
                 || normalized != stored {

@@ -160,8 +160,22 @@ final class DeviceClientTests: XCTestCase {
         var valid = Data(repeating: 0, count: 4096)
         valid[0] = 0xE9
         XCTAssertTrue(DeviceClient.isValidFirmwareImage(valid))
+        XCTAssertFalse(DeviceClient.isValidFirmwareImage(valid, boardID: ""))
+        XCTAssertFalse(DeviceClient.isValidFirmwareImage(valid, boardID: "unknown-board"))
         XCTAssertFalse(DeviceClient.isValidFirmwareImage(Data(repeating: 0, count: 4096)))
         XCTAssertFalse(DeviceClient.isValidFirmwareImage(Data([0xE9])))
+    }
+
+    func testFirmwareUpdatePreservesANondefaultDisplayAlreadySelected() {
+        var current = DeviceInfo()
+        current.mode = "salary"
+        let done = expectation(description: "existing screen retained without a request")
+        DeviceClient.restoreDisplayAfterUpdate(previous: "portfolio", current: current,
+                                               at: URL(string: "http://127.0.0.1:1")!) { error in
+            XCTAssertNil(error)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 1)
     }
 
     func testFirmwareImageValidationRejectsWrongChipFamily() {

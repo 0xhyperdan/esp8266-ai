@@ -17,10 +17,9 @@ STDERR_PATH="$LOG_DIR/bridge-error.log"
 cd "$SCRIPT_DIR"
 swift build -c release
 
-SOURCE_BINARY="$SCRIPT_DIR/.build/release/AIClockBridge"
-SOURCE_BUNDLE=$(/usr/bin/find "$SCRIPT_DIR/.build" \
-  -type d -path '*/release/AIClockBridge_AIClockBridge.bundle' \
-  -print -quit)
+BIN_DIR=$(swift build -c release --show-bin-path)
+SOURCE_BINARY="$BIN_DIR/AIClockBridge"
+SOURCE_BUNDLE="$BIN_DIR/AIClockBridge_AIClockBridge.bundle"
 
 if [[ ! -x "$SOURCE_BINARY" ]]; then
   print -u2 "Release binary was not produced: $SOURCE_BINARY"

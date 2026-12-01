@@ -1,6 +1,6 @@
 # Development
 
-This repository contains the ESP8266 / ESP32-S3 firmware and the macOS / Windows bridge apps. Retained user-facing pages are weather, music, stocks, and salary. Device administration covers multi-device pairing, Wi-Fi or USB transport, brightness, web OTA, IMU auto-rotation, and battery awareness.
+This repository contains the ESP8266 / ESP32-S3 firmware and the macOS / Windows bridge apps. Retained user-facing pages include weather, music, stocks, portfolio, and salary. Device administration covers multi-device pairing, Wi-Fi or USB transport, brightness, web OTA, IMU auto-rotation, and battery awareness.
 
 ```text
 firmware/       Arduino firmware and PlatformIO environments
@@ -40,7 +40,7 @@ swift test --disable-sandbox
 swift build -c release --disable-sandbox
 ```
 
-The app serves `/status`, `/music`, `/stock`, `/weather`, and their RGB565/compressed assets. It discovers multiple devices, mirrors the selected screen, controls brightness/pages/salary, configures weather and stocks, uploads firmware, and uses USB serial when a compatible port is linked. Sleep notifications pause monitors and wake notifications resume them.
+The app serves `/status`, `/music`, `/stock`, `/portfolio`, `/weather`, and their RGB565/compressed assets. It discovers multiple devices, mirrors the selected screen, controls brightness/pages/salary, configures weather and stocks, uploads firmware, and uses USB serial when a compatible port is linked. Sleep notifications pause monitors and wake notifications resume them.
 
 Focused regression tests cover legacy mode migration, minimal status serialization, the USB `#STATUS` line format, clock discovery, weather assets, device transport, and sleep/wake behavior.
 
@@ -82,14 +82,15 @@ Bridge-facing endpoints:
 |---|---|---|
 | GET | `/status` | Minimal timestamp/music heartbeat |
 | GET | `/music`, `/stock`, `/weather` | Feature payloads |
+| GET | `/portfolio` | Current 240 × 240 account page with totals in one quote currency and up to two positions. Each row carries its ASCII code. Optional fields include the market prefix, company name, and a base64-encoded 64 × 16 monochrome name label. USB carries the same JSON in a `#PORTFOLIO` frame. |
 | GET | `/music/*.raw`, `/stock/names*.raw`, `/weather/*.raw`, `/printer/screen.raw` | RGB565/compressed assets |
 
 Device administration:
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/info` | Device identity, transport, mode, hardware, salary, battery, orientation, OTA |
-| POST | `/api/display` | `mode=weather,music,stock,salary,printer`; printer is native on ESP32-S3 and Mac-bridged on ESP8266; legacy Agent, `net`, and `pomodoro` modes migrate to weather |
+| GET | `/api/info` | Device identity, transport, mode, portfolio display status, hardware, salary, battery, orientation, OTA |
+| POST | `/api/display` | `mode=weather,music,stock,portfolio,salary,printer`; printer is native on ESP32-S3 and Mac-bridged on ESP8266; legacy Agent, `net`, and `pomodoro` modes migrate to weather |
 | POST | `/api/bridge` | `host=ip:port` |
 | POST | `/api/brightness` | `level=0..100` |
 | POST | `/api/orientation` | `auto=true/false` when IMU is available |

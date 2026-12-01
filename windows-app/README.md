@@ -12,6 +12,9 @@ This Windows tray app pairs with AI Clock devices and serves the retained dashbo
   - `/status`: minimal timestamp and music-playing heartbeat
   - `/music`, `/stock`, `/music/*.raw`, and `/stock/names*.raw`
 - Windows Now Playing powers the music page and Tencent quotes power the stock page.
+  Each open exchange refreshes once a second. Pre-open, lunch and closing
+  snapshots are taken once per symbol, with the same exchange calendar and
+  Hong Kong closing-auction timing as the Mac bridge. Saved snapshots survive restarts.
 
 Weather fetching and weather location configuration live in the Mac bridge. The Windows app can still select the device's weather page. Legacy Agent display modes normalize to weather.
 
@@ -34,6 +37,6 @@ cd windows-app\BridgeTests
 dotnet run
 ```
 
-These checks cover the minimal heartbeat, legacy mode migration, and device discovery responses without obsolete agent fields. Pomodoro controls have been removed. Native printer configuration is available from the ESP32-S3 device web page; the Mac app additionally provides a dedicated menu and preview. WinForms interaction still requires manual validation on Windows.
+These checks cover the minimal heartbeat, legacy mode migration, device discovery responses without obsolete agent fields, invariant stock quote parsing, partial quote merging, and per-exchange scheduling, holidays and half days. Pomodoro controls have been removed. Native printer configuration is available from the ESP32-S3 device web page; the Mac app additionally provides a dedicated menu and preview. WinForms interaction still requires manual validation on Windows.
 
 Settings persist in `%APPDATA%\AIClockBridge\settings.json`.

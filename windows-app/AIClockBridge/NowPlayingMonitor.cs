@@ -78,14 +78,22 @@ sealed class NowPlayingMonitor
 
     public byte[] ToJson()
     {
-        RenderTextIfNeeded();
-        var s = Snapshot;
-        int tRev;
-        bool hasArtwork;
-        lock (_lock)
+        // Keep metadata, text_rev and cover state from the same instant: a
+        // poll landing between separate reads could otherwise pair a new title
+        // with an old strip revision, leaving the device on stale pixels.
+        MediaSnapshot s = null;
+        int tRev = 0;
+        bool hasArtwork = false;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            tRev = _textRev;
-            hasArtwork = _coverRgb565.Length > 0;
+            RenderTextIfNeeded();
+            lock (_lock)
+            {
+                s = CurrentLocked();
+                tRev = _textRev;
+                hasArtwork = _coverRgb565.Length > 0;
+                if (s.Title + "\n" + s.Artist == _lastTextKey) break;
+            }
         }
         return JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object>
         {
@@ -178,7 +186,7 @@ sealed class NowPlayingMonitor
             var session = _manager?.GetCurrentSession();
             if (session == null)
             {
-                Apply(new MediaSnapshot(), null);
+                Apply(new MediaSnapshot(), null, false);
                 return;
             }
 
@@ -207,6 +215,7 @@ sealed class NowPlayingMonitor
             next.Playing = playing && next.Title.Length > 0;
 
             byte[] artworkData = null;
+            var hasThumbnail = props?.Thumbnail != null;
             if (props?.Thumbnail != null)
             {
                 try
@@ -218,7 +227,7 @@ sealed class NowPlayingMonitor
                     // some apps hand out broken thumbnail streams
                 }
             }
-            Apply(next, artworkData);
+            Apply(next, artworkData, hasThumbnail);
         }
         catch
         {
@@ -235,34 +244,62 @@ sealed class NowPlayingMonitor
         using var stream = await reference.OpenReadAsync();
         var size = (int)stream.Size;
         if (size <= 0 || size > 10_000_000) return null;
-        var reader = new DataReader(stream.GetInputStreamAt(0));
+        using var reader = new DataReader(stream.GetInputStreamAt(0));
         await reader.LoadAsync((uint)size);
         var bytes = new byte[size];
         reader.ReadBytes(bytes);
         return bytes;
     }
 
-    void Apply(MediaSnapshot next, byte[] artworkData)
+    void Apply(MediaSnapshot next, byte[] artworkData, bool hasThumbnail)
     {
         if (ShouldIgnoreAsTransientEmpty(next)) return;
 
         var artworkHash = ArtworkHash(artworkData);
-        var cover = artworkData != null ? MakeCoverRgb565(artworkData, CoverW, CoverH) : null;
+        // Decoding and resizing the thumbnail is far more expensive than
+        // hashing it, and the same artwork is reported on every poll. Only
+        // decode when the bytes actually changed.
+        bool artworkChanged;
+        lock (_lock)
+        {
+            artworkChanged = artworkHash != 0 && artworkHash != _lastArtworkHash;
+        }
+        var cover = artworkChanged
+            ? MakeCoverRgb565(artworkData, CoverW, CoverH)
+            : null;
 
         lock (_lock)
         {
+            var sameTrack = next.Title == _snapshot.Title && next.Artist == _snapshot.Artist;
             next.ArtworkRev = _snapshot.ArtworkRev;
-            if (artworkHash != 0 && artworkHash != _lastArtworkHash && cover != null)
+            if (artworkChanged)
             {
-                _coverRgb565 = cover;
-                _lastArtworkHash = artworkHash;
-                next.ArtworkRev++;
+                if (cover != null)
+                {
+                    _coverRgb565 = cover;
+                    _lastArtworkHash = artworkHash;
+                    next.ArtworkRev++;
+                }
+                else if (_lastArtworkHash != 0 && !sameTrack)
+                {
+                    // A different track supplied undecodable artwork: drop the
+                    // old cover rather than showing the previous song's art.
+                    _coverRgb565 = Array.Empty<byte>();
+                    _lastArtworkHash = 0;
+                    next.ArtworkRev++;
+                }
             }
             else if (artworkHash == 0 && _lastArtworkHash != 0)
             {
-                _coverRgb565 = Array.Empty<byte>();
-                _lastArtworkHash = 0;
-                next.ArtworkRev++;
+                // Only drop the cover when the source really has no artwork
+                // (or the track changed). A failed thumbnail read for the same
+                // track is transient and must not erase the good bitmap.
+                if (!hasThumbnail || !sameTrack)
+                {
+                    _coverRgb565 = Array.Empty<byte>();
+                    _lastArtworkHash = 0;
+                    next.ArtworkRev++;
+                }
             }
             _snapshot = next;
         }

@@ -60,7 +60,9 @@ static class DeviceClient
         {
             var h = Host.Trim();
             if (h.Length == 0) return null;
-            return Uri.TryCreate(h.StartsWith("http") ? h : $"http://{h}", UriKind.Absolute,
+            var hasScheme = h.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || h.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+            return Uri.TryCreate(hasScheme ? h : $"http://{h}", UriKind.Absolute,
                 out var uri) ? uri : null;
         }
     }
@@ -194,7 +196,7 @@ static class DeviceClient
     {
         var candidates = new List<string>();
         if (LastSeenIp.Length > 0) candidates.Add(LastSeenIp);
-        var configured = Host.Split(':')[0];
+        var configured = BaseUrl?.Authority ?? Host.Split(':')[0];
         if (configured.Length > 0 && !candidates.Contains(configured)) candidates.Add(configured);
 
         foreach (var ip in candidates)

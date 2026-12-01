@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 
 // Live "mirror" of the ESP8266 screen, shown in a popover from the menu-bar
 // icon. Not a video stream: the Mac re-renders the same scene from the same
@@ -34,6 +35,15 @@ final class MirrorView: NSView {
     var deviceOK = false
     var stockMode = false
     var stockRows: [StockMonitor.Row] = []
+    var portfolioMode = false
+    var portfolioPage = PortfolioPage.empty {
+        didSet {
+            if oldValue.currency == portfolioPage.currency && oldValue.pnl != portfolioPage.pnl {
+                portfolioChangedAt = ProcessInfo.processInfo.systemUptime
+            }
+        }
+    }
+    private var portfolioChangedAt = -Double.infinity
     var weatherMode = false
     var weatherImage: NSImage?
     var salaryMode = false
@@ -41,6 +51,28 @@ final class MirrorView: NSView {
     var salaryRateYuanPerSecond = 0.0
     var salaryDailyWorkS = 8 * 60 * 60
     var salaryStatus = "CONFIGURE SALARY"
+    var salaryWorking = false
+    private var drawnMuyuFrame = -1
+    private static let muyuSize = CGSize(width: 144, height: 90)
+    private static let muyuFrames: [NSImage] = {
+        guard let url = Bundle.aiClockResources.url(forResource: "muyu-frames", withExtension: "png"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let atlas = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return [] }
+        let size = muyuSize
+        let frameWidth = Int(size.width)
+        return (0..<(atlas.width / frameWidth)).compactMap { index in
+            let rect = CGRect(origin: CGPoint(x: index * frameWidth, y: 0), size: size)
+            return atlas.cropping(to: rect).map { NSImage(cgImage: $0, size: size) }
+        }
+    }()
+
+    private var muyuFrame: Int {
+        guard salaryWorking else { return 0 }
+        let pose = (Int(ProcessInfo.processInfo.systemUptime * 1000) % 1000) / 45
+        return pose < Self.muyuFrames.count ? pose : 0
+    }
+
+    var muyuNeedsDisplay: Bool { muyuFrame != drawnMuyuFrame }
     var salaryElapsedS = 0
     var musicMode = false
     var musicTitle = ""
@@ -65,6 +97,13 @@ final class MirrorView: NSView {
         panel.fill()
         panel.addClip()
 
+        if portfolioMode {
+            PortfolioScene.draw(portfolioPage, time: ProcessInfo.processInfo.systemUptime,
+                                changedAt: portfolioChangedAt,
+                                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            ctx.restoreGState()
+            return
+        }
         if printerMode {
             PrinterScene.draw(printerStatus, deviceOnline: deviceOK)
             ctx.restoreGState()
@@ -185,21 +224,18 @@ final class MirrorView: NSView {
     }
 
 
-    // Salary scene mirrors the firmware's poster-style page: black sky, gold
-    // coin with ¥, big gold amount, muted rate caption, gold progress bar.
+    // Salary scene mirrors the wooden fish and workday progress.
     private func drawSalaryScene() {
         let center = NSMutableParagraphStyle()
         center.alignment = .center
         let gold = NSColor(red: 1.0, green: 207 / 255, blue: 77 / 255, alpha: 1)
-        let goldDim = NSColor(red: 200 / 255, green: 151 / 255, blue: 31 / 255, alpha: 1)
-        let mark = NSColor(red: 138 / 255, green: 90 / 255, blue: 20 / 255, alpha: 1)
         let muted = NSColor(red: 151 / 255, green: 160 / 255, blue: 181 / 255, alpha: 1)
         let track = NSColor(red: 44 / 255, green: 53 / 255, blue: 80 / 255, alpha: 1)
-        let active = salaryStatus == "EARNING NOW"
+        let active = salaryWorking
         let progress = max(0, min(1, Double(salaryElapsedS) / Double(max(1, salaryDailyWorkS))))
 
         let statusNames = [
-            "EARNING NOW": "计薪中",
+            "EARNING NOW": "摸鱼中",
             "LUNCH BREAK - PAUSED": "午休暂停",
             "WEEKEND - PAUSED": "周末暂停",
             "BEFORE WORK": "上班前",
@@ -210,32 +246,15 @@ final class MirrorView: NSView {
         let statusText = statusNames[salaryStatus] ?? salaryStatus
         let configured = salaryStatus != "CONFIGURE SALARY"
 
-        ("每秒进账" as NSString).draw(in: NSRect(x: 0, y: 8, width: 240, height: 22), withAttributes: [
-            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
-            .foregroundColor: NSColor.white, .paragraphStyle: center,
-        ])
-
-        // gold coin with a ¥ mark, same geometry as the firmware's r=30 coin
-        let coinCenter = NSPoint(x: 120, y: 64)
-        let coin = NSBezierPath(ovalIn: NSRect(x: coinCenter.x - 30, y: coinCenter.y - 30, width: 60, height: 60))
-        goldDim.setFill(); coin.fill()
-        let face = NSBezierPath(ovalIn: NSRect(x: coinCenter.x - 27, y: coinCenter.y - 27, width: 54, height: 54))
-        gold.setFill(); face.fill()
-        let ring = NSBezierPath(ovalIn: NSRect(x: coinCenter.x - 21, y: coinCenter.y - 21, width: 42, height: 42))
-        ring.lineWidth = 1.5; goldDim.setStroke(); ring.stroke()
-        let yen = NSBezierPath()
-        yen.lineWidth = 2
-        yen.lineCapStyle = .round
-        yen.move(to: NSPoint(x: coinCenter.x - 11, y: coinCenter.y - 13))
-        yen.line(to: NSPoint(x: coinCenter.x, y: coinCenter.y - 3))
-        yen.move(to: NSPoint(x: coinCenter.x + 11, y: coinCenter.y - 13))
-        yen.line(to: NSPoint(x: coinCenter.x, y: coinCenter.y - 3))
-        yen.move(to: NSPoint(x: coinCenter.x, y: coinCenter.y - 3))
-        yen.line(to: NSPoint(x: coinCenter.x, y: coinCenter.y + 14))
-        mark.setStroke(); yen.stroke()
-        mark.setFill()
-        NSRect(x: coinCenter.x - 10, y: coinCenter.y + 2, width: 20, height: 2).fill()
-        NSRect(x: coinCenter.x - 10, y: coinCenter.y + 7, width: 20, height: 2).fill()
+        drawnMuyuFrame = muyuFrame
+        if Self.muyuFrames.indices.contains(drawnMuyuFrame) {
+            let size = Self.muyuSize
+            let origin = CGPoint(x: (240 - size.width) / 2, y: 94 - size.height)
+            Self.muyuFrames[drawnMuyuFrame].draw(
+                in: NSRect(origin: origin, size: size), from: .zero,
+                operation: .copy, fraction: 1, respectFlipped: true,
+                hints: [.interpolation: NSImageInterpolation.none.rawValue])
+        }
 
         let amount = salaryEarnedYuan > 0 ? String(format: "%.2f", salaryEarnedYuan)
             : (configured ? "0.00" : "--")
@@ -364,6 +383,8 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     private var pollTimer: Timer?
     private var weatherAnimationTimer: Timer?
     private var lastInfo: DeviceInfo?
+    private var infoRequest: (address: String, id: UUID)?
+    private var decodedArtworkRevision: Int?
     private var deviceAddresses: [String] = []
     private weak var contentContainer: NSView?
     private var singleDeviceTopConstraint: NSLayoutConstraint?
@@ -538,7 +559,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-                refreshDeviceControl()
+            refreshDeviceControl()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startTimers()
             tick()
@@ -555,6 +576,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     }
 
     private func stopTimers() {
+        infoRequest = nil
         pollTimer?.invalidate()
         weatherAnimationTimer?.invalidate()
         pollTimer = nil
@@ -571,18 +593,33 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             withTimeInterval: Double(WeatherMonitor.astronautFrameIntervalMilliseconds) / 1000,
             repeats: true
         ) { [weak self] _ in
-            guard let self, self.popover.isShown, self.mirror.weatherMode else { return }
-            self.mirror.weatherImage = self.weatherMonitor.screenImage()
-            self.mirror.needsDisplay = true
+            guard let self, self.popover.isShown else { return }
+            if self.mirror.weatherMode {
+                self.mirror.weatherImage = self.weatherMonitor.screenImage()
+                self.mirror.needsDisplay = true
+            } else if self.mirror.salaryMode && self.mirror.muyuNeedsDisplay {
+                self.mirror.needsDisplay = true
+            } else if self.mirror.portfolioMode && self.mirror.portfolioPage.state == .live
+                        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                self.mirror.needsDisplay = true
+            }
         }
     }
 
     private func tick() {
         refreshDeviceControl()
+        if mirror.portfolioMode {
+            mirror.portfolioPage = stockMonitor.portfolioPage(at: Date())
+            mirror.needsDisplay = true
+        }
         let requestedAddress = DeviceClient.host
+        guard infoRequest?.address != requestedAddress else { return }
+        let id = UUID()
+        infoRequest = (requestedAddress, id)
         DeviceClient.fetchInfo { [weak self] result in
-            guard let self = self, self.popover.isShown,
-                  requestedAddress == DeviceClient.host else { return }
+            guard let self, self.infoRequest?.id == id else { return }
+            self.infoRequest = nil
+            guard self.popover.isShown, requestedAddress == DeviceClient.host else { return }
             switch result {
             case let .success(info):
                 let changedPrinterSupport = self.lastInfo?.printer.supported != info.printer.supported
@@ -599,6 +636,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                     : info.mode == "weather"
                         ? "\u{5929}\u{6C14}\u{65F6}\u{949F}"
                     : info.mode == "printer" ? "打印机状态"
+                    : info.mode == "portfolio" ? "持仓看板"
                     : info.mode == "salary" ? "工资进账" : "固定显示"
                 self.statusLabel.stringValue = "\(info.ip) · \(modeText) · 数据 \(info.bridge)"
             case .failure:
@@ -627,8 +665,14 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
         // page can still be temporarily promoted to music by the heartbeat.
         mirror.musicMode = info.effective == "music"
         mirror.stockMode = info.effective == "stock"
+        mirror.portfolioMode = info.effective == "portfolio"
+        if mirror.portfolioMode { mirror.portfolioPage = stockMonitor.portfolioPage(at: Date()) }
         mirror.weatherMode = info.effective == "weather"
         mirror.salaryMode = info.effective == "salary"
+        if mirror.portfolioMode {
+            mirror.needsDisplay = true
+            return
+        }
         if mirror.weatherMode {
             mirror.weatherImage = weatherMonitor.screenImage()
             mirror.needsDisplay = true
@@ -640,6 +684,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             mirror.salaryDailyWorkS = info.salaryDailyWorkS
             mirror.salaryElapsedS = info.salaryElapsedS
             mirror.salaryStatus = info.salaryStatus
+            mirror.salaryWorking = info.salaryWorking ?? (info.salaryStatus == "EARNING NOW")
             mirror.needsDisplay = true
             return
         }
@@ -655,7 +700,10 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
             mirror.musicElapsed = s.elapsed
             mirror.musicDuration = s.duration
             mirror.musicPlaying = s.playing
-            mirror.musicCover = decodeCover(nowPlaying.coverRGB565, w: 128, h: 128)
+            if decodedArtworkRevision != s.artworkRev {
+                mirror.musicCover = decodeCover(nowPlaying.coverRGB565, w: 128, h: 128)
+                decodedArtworkRevision = s.artworkRev
+            }
             mirror.needsDisplay = true
             return
         }
@@ -667,9 +715,15 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
     @objc private func modeChanged() {
         guard selectableModes.indices.contains(modeControl.selectedSegment) else { return }
         let mode = selectableModes[modeControl.selectedSegment]
+        if mode == "portfolio", let lastInfo, !lastInfo.portfolioSupported {
+            modeControl.selectedSegment = selectableModes.firstIndex(of: lastInfo.mode) ?? 0
+            statusLabel.stringValue = "小屏需更新到 1.2.0，Mac 可在右键菜单查看持仓"
+            return
+        }
         statusLabel.stringValue = "正在切换…"
+        let address = DeviceClient.host
         DeviceClient.setDisplayMode(mode) { [weak self] error in
-            guard let self else { return }
+            guard let self, self.popover.isShown, DeviceClient.host == address else { return }
             if error != nil {
                 let confirmedMode = self.lastInfo.map {
                     DisplayModeDescriptor.normalizedMode($0.mode)
@@ -683,6 +737,7 @@ final class MirrorPopoverController: NSObject, NSPopoverDelegate {
                     : "切换失败：无法连接 \(DeviceClient.host)"
                 return
             }
+            self.infoRequest = nil
             self.tick()
         }
     }

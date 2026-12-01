@@ -23,7 +23,8 @@ final class NowPlayingMonitor {
     private var getNowPlayingInfo: GetNowPlayingInfoFn?
     private var _snapshot = Snapshot()
     private var _coverRGB565 = Data()
-    private var lastArtworkHash = 0
+    private var lastArtworkHash: Int?
+    private var pollGeneration = 0
     private var helperRunning = false
     private(set) var isRunning = false
     // Pre-rendered title/artist strip for the device. The ESP8266's built-in
@@ -80,6 +81,7 @@ final class NowPlayingMonitor {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        pollGeneration += 1
         timer?.invalidate()
         timer = nil
     }
@@ -177,17 +179,19 @@ final class NowPlayingMonitor {
             return
         }
         helperRunning = true
+        pollGeneration += 1
+        let generation = pollGeneration
         lock.unlock()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Self.runProbe()
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if self.isRunning, let result {
+                if self.isRunning, self.pollGeneration == generation, let result {
                     self.applyProbe(result)
-                } else if self.isRunning, let getNowPlayingInfo = self.getNowPlayingInfo {
+                } else if self.isRunning, self.pollGeneration == generation, let getNowPlayingInfo = self.getNowPlayingInfo {
                     getNowPlayingInfo(.main) { [weak self] info in
-                        guard let self = self, self.isRunning else { return }
+                        guard let self, self.isRunning, self.pollGeneration == generation else { return }
                         self.apply(info: info ?? [:])
                     }
                 }
@@ -240,25 +244,7 @@ final class NowPlayingMonitor {
         next.elapsed = elapsed
         next.duration = duration
         next.updatedAt = now
-        if shouldIgnoreAsTransientEmpty(next) { return }
-
-        let artworkData = dataValue(info["kMRMediaRemoteNowPlayingInfoArtworkData"])
-        let artworkHash = artworkData?.hashValue ?? 0
-        let cover = artworkData.flatMap { Self.makeCoverRGB565(from: $0, w: coverW, h: coverH) }
-
-        lock.lock()
-        next.artworkRev = _snapshot.artworkRev
-        if artworkHash != 0, artworkHash != lastArtworkHash, let cover {
-            _coverRGB565 = cover
-            lastArtworkHash = artworkHash
-            next.artworkRev += 1
-        } else if artworkHash == 0, lastArtworkHash != 0 {
-            _coverRGB565 = Data()
-            lastArtworkHash = 0
-            next.artworkRev += 1
-        }
-        _snapshot = next
-        lock.unlock()
+        publish(next, artwork: dataValue(info["kMRMediaRemoteNowPlayingInfoArtworkData"]))
     }
 
     private func applyProbe(_ obj: [String: Any]) {
@@ -269,11 +255,6 @@ final class NowPlayingMonitor {
         let playing = (obj["playing"] as? Bool) ?? false
         let elapsed = doubleValue(obj["elapsed"]) ?? 0
         let duration = doubleValue(obj["duration"]) ?? 0
-        let artworkString = stringValue(obj["artwork_b64"])
-        let artworkData = artworkString.isEmpty ? nil : Data(base64Encoded: artworkString)
-        let artworkHash = artworkData?.hashValue ?? 0
-        let cover = artworkData.flatMap { Self.makeCoverRGB565(from: $0, w: coverW, h: coverH) }
-
         var next = Snapshot()
         next.title = title
         next.artist = artist
@@ -282,17 +263,22 @@ final class NowPlayingMonitor {
         next.playing = playing && !title.isEmpty && !Self.stalledAtEnd(next.elapsed, duration)
         next.duration = duration
         next.updatedAt = now
-        if shouldIgnoreAsTransientEmpty(next) { return }
+        let encoded = stringValue(obj["artwork_b64"])
+        publish(next, artwork: encoded.isEmpty ? nil : Data(base64Encoded: encoded))
+    }
 
+    // Both callbacks publish on the main thread. Decode the cover only when it changes.
+    private func publish(_ update: Snapshot, artwork: Data?) {
+        guard !shouldIgnoreAsTransientEmpty(update) else { return }
+        let hash = artwork?.hashValue
+        let changed = hash != lastArtworkHash
+        let cover = changed ? artwork.flatMap { Self.makeCoverRGB565(from: $0, w: coverW, h: coverH) } : nil
+        var next = update
         lock.lock()
         next.artworkRev = _snapshot.artworkRev
-        if artworkHash != 0, artworkHash != lastArtworkHash, let cover {
-            _coverRGB565 = cover
-            lastArtworkHash = artworkHash
-            next.artworkRev += 1
-        } else if artworkHash == 0, lastArtworkHash != 0 {
-            _coverRGB565 = Data()
-            lastArtworkHash = 0
+        if changed, artwork == nil || cover != nil {
+            _coverRGB565 = cover ?? Data()
+            lastArtworkHash = hash
             next.artworkRev += 1
         }
         _snapshot = next
@@ -366,13 +352,14 @@ final class NowPlayingMonitor {
     }
 
     private static func runProbe() -> [String: Any]? {
-        guard let script = ensureProbeScript() else { return nil }
+        guard let script = Bundle.aiClockResources.url(forResource: "NowPlayingProbe", withExtension: "swift",
+                                                       subdirectory: "SupportScripts") else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
         process.arguments = [script.path]
         let out = Pipe()
         process.standardOutput = out
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -382,91 +369,6 @@ final class NowPlayingMonitor {
         }
         return obj
     }
-
-    private static func ensureProbeScript() -> URL? {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("aiclock-nowplaying-probe.swift")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            do {
-                try probeScript.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                return nil
-            }
-        }
-        return url
-    }
-
-    private static let probeScript = #"""
-import Foundation
-import Dispatch
-
-typealias Fn = @convention(c) (DispatchQueue, @escaping ([AnyHashable: Any]?) -> Void) -> Void
-
-func stringValue(_ any: Any?) -> String {
-    (any as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-}
-
-func doubleValue(_ any: Any?) -> Double? {
-    if let n = any as? NSNumber { return n.doubleValue }
-    if let d = any as? Double { return d }
-    return nil
-}
-
-func dateValue(_ any: Any?) -> Date? {
-    if let d = any as? Date { return d }
-    if let n = any as? NSNumber { return Date(timeIntervalSince1970: n.doubleValue) }
-    return nil
-}
-
-func dataValue(_ any: Any?) -> Data? {
-    if let d = any as? Data { return d }
-    if let d = any as? NSData { return d as Data }
-    return nil
-}
-
-let path = "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote"
-guard let handle = dlopen(path, RTLD_NOW),
-      let sym = dlsym(handle, "MRMediaRemoteGetNowPlayingInfo") else {
-    print("{}")
-    exit(0)
-}
-let fn = unsafeBitCast(sym, to: Fn.self)
-let sem = DispatchSemaphore(value: 0)
-var output: [String: Any] = [:]
-fn(.main) { info in
-    let info = info ?? [:]
-    let now = Date()
-    let timestamp = dateValue(info["kMRMediaRemoteNowPlayingInfoTimestamp"])
-    let rate = doubleValue(info["kMRMediaRemoteNowPlayingInfoPlaybackRate"]) ?? 0
-    let rawElapsed = doubleValue(info["kMRMediaRemoteNowPlayingInfoElapsedTime"]) ?? 0
-    let duration = doubleValue(info["kMRMediaRemoteNowPlayingInfoDuration"]) ?? 0
-    var elapsed = rawElapsed
-    if rate > 0, let timestamp {
-        elapsed += now.timeIntervalSince(timestamp) * rate
-    }
-    elapsed = duration > 0 ? max(0, min(duration, elapsed)) : max(0, elapsed)
-    let artwork = dataValue(info["kMRMediaRemoteNowPlayingInfoArtworkData"])
-    output = [
-        "title": stringValue(info["kMRMediaRemoteNowPlayingInfoTitle"]),
-        "artist": stringValue(info["kMRMediaRemoteNowPlayingInfoArtist"]),
-        "album": stringValue(info["kMRMediaRemoteNowPlayingInfoAlbum"]),
-        "playing": rate > 0.01,
-        "elapsed": elapsed,
-        "duration": duration,
-        "artwork_b64": artwork?.base64EncodedString() ?? "",
-    ]
-    sem.signal()
-}
-RunLoop.main.perform { }
-DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-    sem.signal()
-}
-while sem.wait(timeout: .now()) != .success {
-    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
-}
-let data = (try? JSONSerialization.data(withJSONObject: output)) ?? Data("{}".utf8)
-FileHandle.standardOutput.write(data)
-"""#
 
     private func stringValue(_ any: Any?) -> String {
         (any as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

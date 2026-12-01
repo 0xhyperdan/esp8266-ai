@@ -3,7 +3,7 @@ import Foundation
 /// Regular trading hours are interpreted in the exchange's time zone.
 /// A snapshot's timestamp identifies one pre-open or completed trading day,
 /// including across sleep and weekends. Unlisted years use regular weekdays.
-enum StockMarket: CaseIterable, Hashable {
+enum StockMarket: String, CaseIterable, Hashable {
     case mainland
     case hongKong
     case unitedStates
@@ -47,7 +47,7 @@ enum StockMarket: CaseIterable, Hashable {
                     let afternoonPreopen = afternoonOpen.addingTimeInterval(-60)
                     if now < afternoonPreopen {
                         return StockMarketWindow(
-                            phase: .pause, until: afternoonPreopen)
+                            phase: .snapshot(morningClose), until: afternoonPreopen, pauseBegan: morningClose)
                     }
                     if now < afternoonOpen {
                         return StockMarketWindow(
@@ -60,7 +60,7 @@ enum StockMarket: CaseIterable, Hashable {
             }
             let finalQuote = closingQuoteDate(for: session)
             if now >= session.close, now < finalQuote {
-                return StockMarketWindow(phase: .pause, until: finalQuote)
+                return StockMarketWindow(phase: .pause, until: finalQuote, pauseBegan: session.close)
             }
         }
 
@@ -123,9 +123,10 @@ enum StockMarket: CaseIterable, Hashable {
         // Calendar.weekday: 1 = Sunday, 7 = Saturday.
         guard weekday != 1, weekday != 7 else { return nil }
 
-        let isClosed = tables.closed[year]?[month]?.contains(dayNumber) == true
-        guard !isClosed else { return nil }
-        let isHalfDay = tables.halfDays[year]?[month]?.contains(dayNumber) == true
+        let dateKey = year * 10000 + month * 100 + dayNumber
+        let days = Self.exchangeDays[rawValue]
+        guard days?.closed.contains(dateKey) != true else { return nil }
+        let isHalfDay = days?.halfDays.contains(dateKey) == true
 
         func localTime(_ hour: Int, _ minute: Int) -> Date {
             // Exchange session times are not inside a DST transition gap.
@@ -214,20 +215,18 @@ enum StockMarket: CaseIterable, Hashable {
 
     // MARK: - Holiday tables
 
-    private struct HolidayTables {
-        /// year -> month -> closed weekday day numbers
-        let closed: [Int: [Int: Set<Int>]]
-        /// year -> month -> half-day weekday day numbers
-        let halfDays: [Int: [Int: Set<Int>]]
+    private struct ExchangeDays: Decodable {
+        let closed: Set<Int>
+        let halfDays: Set<Int>
     }
 
-    private var tables: HolidayTables {
-        switch self {
-        case .mainland: return Self.mainlandTables
-        case .hongKong: return Self.hongKongTables
-        case .unitedStates: return Self.usTables
-        }
-    }
+    // Windows embeds the same YYYYMMDD list. Unlisted years use regular weekdays.
+    private static let exchangeDays: [String: ExchangeDays] = {
+        guard let url = Bundle.aiClockResources.url(forResource: "StockMarketDays", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let days = try? JSONDecoder().decode([String: ExchangeDays].self, from: data) else { return [:] }
+        return days
+    }()
 
     // Sources for the bundled weekday tables (checked 2026-11). Weekends are
     // omitted because they are always closed, including makeup workdays.
@@ -257,84 +256,24 @@ enum StockMarket: CaseIterable, Hashable {
     // Nov 25, Dec 24. Half day: Nov 26.
     // 2028 closed: Jan 17, Feb 21, Apr 14, May 29, Jun 19, Jul 4, Sep 4,
     // Nov 23, Dec 25. Half days: Jul 3, Nov 24.
-    private static let mainlandTables = HolidayTables(
-        closed: [
-            2026: [
-                1: [1, 2],
-                2: [16, 17, 18, 19, 20, 23],
-                4: [6],
-                5: [1, 4, 5],
-                6: [19],
-                9: [25],
-                10: [1, 2, 5, 6, 7],
-            ],
-            2027: [
-                1: [1],
-                2: [5, 8, 9, 10, 11, 12],
-                4: [5],
-                5: [3, 4, 5],
-                6: [9],
-                9: [15],
-                10: [1, 4, 5, 6, 7],
-            ],
-        ],
-        halfDays: [:])
 
-    private static let hongKongTables = HolidayTables(
-        closed: [
-            2026: [
-                1: [1],
-                2: [17, 18, 19],
-                4: [3, 6, 7],
-                5: [1, 25],
-                6: [19],
-                7: [1],
-                10: [1, 19],
-                12: [25],
-            ],
-            2027: [
-                1: [1],
-                2: [8, 9],
-                3: [26, 29],
-                4: [5],
-                5: [13],
-                6: [9],
-                7: [1],
-                9: [16],
-                10: [1, 8],
-                12: [27],
-            ],
-        ],
-        halfDays: [
-            2026: [2: [16], 12: [24, 31]],
-            2027: [2: [5], 12: [24, 31]],
-        ])
-
-    private static let usTables = HolidayTables(
-        closed: [
-            2026: [
-                1: [1, 19], 2: [16], 4: [3], 5: [25], 6: [19],
-                7: [3], 9: [7], 11: [26], 12: [25],
-            ],
-            2027: [
-                1: [1, 18], 2: [15], 3: [26], 5: [31], 6: [18],
-                7: [5], 9: [6], 11: [25], 12: [24],
-            ],
-            2028: [
-                1: [17], 2: [21], 4: [14], 5: [29], 6: [19],
-                7: [4], 9: [4], 11: [23], 12: [25],
-            ],
-        ],
-        halfDays: [
-            2026: [11: [27], 12: [24]],
-            2027: [11: [26]],
-            2028: [7: [3], 11: [24]],
-        ])
 }
 
 struct StockMarketWindow {
     let phase: StockTradingPhase
     let until: Date
+    var pauseBegan: Date? = nil
+
+    func hasCurrentQuote(receivedAt: Date?, now: Date) -> Bool {
+        guard let receivedAt else { return false }
+        switch phase {
+        case .open: return receivedAt >= now.addingTimeInterval(-10)
+        case .snapshot(let event): return receivedAt >= event
+        case .pause:
+            guard let pauseBegan else { return false }
+            return receivedAt >= pauseBegan.addingTimeInterval(-10)
+        }
+    }
 }
 
 enum StockTradingPhase: Equatable {

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Globalization;
 
 namespace AIClockBridge;
 
@@ -8,13 +9,15 @@ namespace AIClockBridge;
 // 0.0.0.0:<port>. Raw TcpListener instead of HttpListener because binding
 // HttpListener to non-localhost prefixes needs an admin urlacl — a plain
 // socket doesn't (only the usual firewall prompt on first run).
-sealed class MiniHttpServer
+sealed class MiniHttpServer : IDisposable
 {
     readonly int _port;
     readonly Dictionary<string, Func<byte[]>> _routes;
     readonly Dictionary<string, Func<byte[]>> _binaryRoutes;
     readonly Dictionary<string, Func<byte[], byte[]>> _postRoutes;
     TcpListener _listener;
+    readonly CancellationTokenSource _stop = new();
+    internal int BoundPort => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// Called with (path, remoteIP) for every request. The ESP8266 polls
     /// /status constantly, so this is how the app learns the device's LAN
@@ -39,20 +42,36 @@ sealed class MiniHttpServer
         Task.Run(AcceptLoop);
     }
 
+    public void Dispose()
+    {
+        _stop.Cancel();
+        _listener?.Stop();
+    }
+
     async Task AcceptLoop()
     {
-        while (true)
+        var token = _stop.Token;
+        while (!token.IsCancellationRequested)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync();
+                client = await _listener.AcceptTcpClientAsync(token);
             }
-            catch
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException)
             {
                 return; // listener stopped
             }
-            _ = Task.Run(() => Handle(client));
+            catch
+            {
+                // A transient accept failure must not silently kill the only
+                // local service; back off and keep listening.
+                if (token.IsCancellationRequested) return;
+                await Task.Delay(100);
+                continue;
+            }
+            _ = Handle(client);
         }
     }
 
@@ -72,49 +91,74 @@ sealed class MiniHttpServer
                 return;
             }
 
-            var buf = new List<byte>(4096);
-            var chunk = new byte[65536];
+            // The clock polls this service every second. A 64 KB scratch
+            // buffer plus List/ToArray copies per request was needless churn;
+            // start small and grow only for unusually large headers.
+            var headerBuffer = new byte[8192];
+            int headerLength = 0;
             int headerEnd = -1;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            var ct = timeout.Token;
             try
             {
                 // read until end of headers
                 while (headerEnd < 0)
                 {
-                    int n = await stream.ReadAsync(chunk);
+                    if (headerLength == headerBuffer.Length)
+                    {
+                        if (headerBuffer.Length >= 32_768) return;
+                        Array.Resize(ref headerBuffer, headerBuffer.Length * 2);
+                    }
+                    int n = await stream.ReadAsync(headerBuffer.AsMemory(headerLength), ct);
                     if (n <= 0) return;
-                    buf.AddRange(chunk.AsSpan(0, n).ToArray());
-                    headerEnd = FindHeaderEnd(buf);
-                    if (buf.Count > 2_000_000) return;
+                    headerLength += n;
+                    headerEnd = FindHeaderEnd(headerBuffer, headerLength);
                 }
 
-                var header = Encoding.UTF8.GetString(buf.ToArray(), 0, headerEnd);
+                var header = Encoding.UTF8.GetString(headerBuffer, 0, headerEnd);
                 var headerLines = header.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
                 var parts = (headerLines.Length > 0 ? headerLines[0] : "").Split(' ');
                 var method = parts.Length >= 1 ? parts[0].ToUpperInvariant() : "GET";
                 var path = parts.Length >= 2 ? parts[1] : "/";
 
-                int contentLength = 0;
+                int? declaredLength = null;
                 foreach (var line in headerLines)
                 {
                     if (line.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase))
-                        int.TryParse(line["content-length:".Length..].Trim(), out contentLength);
+                    {
+                        if (!int.TryParse(line["content-length:".Length..].Trim(), NumberStyles.None,
+                                CultureInfo.InvariantCulture, out var length) || length > 1_000_000 ||
+                            (declaredLength.HasValue && declaredLength != length)) return;
+                        declaredLength = length;
+                    }
                 }
 
                 int bodyStart = headerEnd + 4;
-                if (method == "POST" && contentLength <= 1_000_000)
+                int contentLength = declaredLength ?? 0;
+                byte[] requestBody = Array.Empty<byte>();
+                if (method == "POST" && contentLength > 0)
                 {
-                    while (buf.Count - bodyStart < contentLength)
+                    // Read the body into its final buffer instead of appending
+                    // every chunk to a List<byte> and copying it again.
+                    requestBody = new byte[contentLength];
+                    int filled = Math.Min(Math.Max(0, headerLength - bodyStart), contentLength);
+                    if (filled > 0)
+                        Buffer.BlockCopy(headerBuffer, bodyStart, requestBody, 0, filled);
+                    while (filled < contentLength)
                     {
-                        int n = await stream.ReadAsync(chunk);
-                        if (n <= 0) break;
-                        buf.AddRange(chunk.AsSpan(0, n).ToArray());
+                        int n = await stream.ReadAsync(requestBody.AsMemory(filled), ct);
+                        if (n <= 0) return;
+                        filled += n;
                     }
                 }
-                int bodyEnd = Math.Min(buf.Count, bodyStart + contentLength);
-                var requestBody = buf.GetRange(bodyStart, Math.Max(0, bodyEnd - bodyStart)).ToArray();
 
                 var response = BuildResponse(client, method, path, requestBody);
-                await stream.WriteAsync(response);
+                await stream.WriteAsync(response.AsMemory(), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                // peer stalled; drop the connection
             }
             catch
             {
@@ -123,9 +167,9 @@ sealed class MiniHttpServer
         }
     }
 
-    static int FindHeaderEnd(List<byte> buf)
+    static int FindHeaderEnd(byte[] buf, int count)
     {
-        for (int i = 0; i + 3 < buf.Count; i++)
+        for (int i = 0; i + 3 < count; i++)
         {
             if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
                 return i;

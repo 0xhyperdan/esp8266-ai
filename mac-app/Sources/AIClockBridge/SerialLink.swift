@@ -80,6 +80,7 @@ final class SerialLink {
     private var lastHelloAt = Date.distantPast
     private var lastStatusAt = Date.distantPast
     private var lastPrinterAt = Date.distantPast
+    private var lastPortfolioAt = Date.distantPast
     private var lastInfoAt = Date.distantPast
     private var rxBuf = Data()
     private var timer: Timer?
@@ -153,6 +154,7 @@ final class SerialLink {
             displayMode = normalizedMode
             reportedInfo.mode = normalizedMode
             reportedInfo.effective = normalizedMode
+            if normalizedMode == "portfolio" { lastPortfolioAt = .distantPast }
             if mode == "weather" {
                 uploadedWeatherScreenRevision = -1
                 lastStatusAt = .distantPast
@@ -222,6 +224,10 @@ final class SerialLink {
         }
         // The envelope carries screen_rev, so native (ESP32) devices consume
         // it purely as evidence that the rendered frame is still offered.
+        if displayMode == "portfolio", now.timeIntervalSince(lastPortfolioAt) >= 1 {
+            lastPortfolioAt = now
+            send(frame("#PORTFOLIO ", stockMonitor.portfolioData(at: now)))
+        }
         if displayMode == "printer", now.timeIntervalSince(lastPrinterAt) >= 2 {
             lastPrinterAt = now
             send(Self.printerEnvelopeFrame(printerScreenRenderer.envelopeJSON()))

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import Foundation
 
 // Watchlist quotes from Tencent's free endpoint (no key, realtime for A-shares,
@@ -15,6 +16,7 @@ final class StockMonitor {
         let price: String // pre-formatted
         let pct: String   // "+1.24%"
         let up: Int       // 1 rising / -1 falling / 0 flat
+        var receivedAt: Date? // Older on-disk quotes have no receipt timestamp.
     }
 
     static let symbolsKey = "stock_symbols"
@@ -57,9 +59,22 @@ final class StockMonitor {
     private let session: URLSession
     private let now: () -> Date
     private var cache: QuoteCache
+    // During one run, even a failed snapshot is attempted only once per symbol and session boundary.
+    private var snapshotAttempts: [String: Date] = [:]
     private var watchlist: [String] = []
+    private(set) var holdings: [PortfolioHolding]
+    private var watchlistEnabled = true
+    private var portfolioEnabled = true
+    private var subscribed: [String] = []
+    private static let holdingsKey = "stock_portfolio_v1"
     private let lock = NSLock()
     private var rows: [Row] = []
+    private var publishedHoldings: [PortfolioHolding] = []
+    private var portfolioQuotes: [String: Row] = [:]
+    private static let companyNamesKey = "stock_portfolio_company_names_v1"
+    private var resolvedNames: [String: String]
+    private var nameLookups: [String: [(String?) -> Void]] = [:]
+    private var pageOrigin: Date
     private var timer: Timer?
     private var activeTask: URLSessionDataTask?
     private var requestGeneration = 0
@@ -80,17 +95,26 @@ final class StockMonitor {
         self.defaults = defaults
         self.session = session
         self.now = now
+        pageOrigin = now()
+        holdings = defaults.data(forKey: Self.holdingsKey).flatMap {
+            try? JSONDecoder().decode([PortfolioHolding].self, from: $0)
+        } ?? []
         cache = defaults.data(forKey: Self.cacheKey).flatMap {
             try? JSONDecoder().decode(QuoteCache.self, from: $0)
         } ?? QuoteCache()
+        resolvedNames = defaults.dictionary(forKey: Self.companyNamesKey) as? [String: String] ?? [:]
+        portfolioQuotes = cache.quotes
     }
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        snapshotAttempts = cache.lastSnapshot.filter { symbol, event in
+            guard let received = cache.quotes[symbol]?.receivedAt else { return false }
+            return received >= event
+        }
         watchlist = Self.readSymbols(from: defaults)
-        publishQuotes()
-        poll()
+        refreshSubscriptions(force: true)
     }
 
     func stop() {
@@ -107,18 +131,66 @@ final class StockMonitor {
     func updateSymbols(_ symbols: [String]) {
         defaults.set(symbols.joined(separator: ","), forKey: Self.symbolsKey)
         watchlist = Self.readSymbols(from: defaults)
-        let retained = Set(watchlist)
-        cache.quotes = cache.quotes.filter { retained.contains($0.key) }
-        cache.lastSnapshot = cache.lastSnapshot.filter { retained.contains($0.key) }
-        publishQuotes()
+        refreshSubscriptions()
         saveCache()
-        poll()
+    }
+
+    func configureSources(watchlist: Bool, portfolio: Bool) {
+        watchlistEnabled = watchlist
+        portfolioEnabled = portfolio
+        refreshSubscriptions()
+    }
+
+    func updateHoldings(_ positions: [PortfolioHolding]) throws {
+        let data = try JSONEncoder().encode(positions)
+        defaults.set(data, forKey: Self.holdingsKey)
+        holdings = positions
+        lock.lock()
+        pageOrigin = now()
+        lock.unlock()
+        refreshSubscriptions()
+        saveCache()
+    }
+
+    private func refreshSubscriptions(force: Bool = false) {
+        let symbols = holdings.map(\.symbol)
+        let retained = Set(watchlist + symbols)
+        // Before start(), the watchlist has not been restored from disk yet.
+        if isRunning {
+            cache.quotes = cache.quotes.filter { retained.contains($0.key) }
+            cache.lastSnapshot = cache.lastSnapshot.filter { retained.contains($0.key) }
+            snapshotAttempts = snapshotAttempts.filter { retained.contains($0.key) }
+        }
+        var seen = Set<String>()
+        let sources = (watchlistEnabled ? watchlist : []) + (portfolioEnabled ? symbols : [])
+        let next = sources.filter { seen.insert($0).inserted }
+        let changed = Set(next) != Set(subscribed)
+        subscribed = next
+        publishQuotes()
+        if changed || force {
+            if subscribed.isEmpty {
+                activeTask?.cancel()
+                activeTask = nil
+                requestGeneration += 1
+            }
+            poll()
+        }
+        // The directory can still supply a new holding's name if its break-time quote is unavailable.
+        if isRunning && portfolioEnabled {
+            let date = now()
+            for symbol in symbols where companyName(for: symbol) == nil &&
+                StockMarket(symbol: symbol).window(at: date).pauseBegan != nil {
+                resolveCompanyName(for: symbol) { _ in }
+            }
+        }
     }
 
     private func publishQuotes() {
         let latest = watchlist.compactMap { cache.quotes[$0] }
         lock.lock()
         rows = latest
+        publishedHoldings = portfolioEnabled ? holdings : []
+        portfolioQuotes = cache.quotes
         lock.unlock()
         renderNamesIfNeeded(latest)
     }
@@ -127,12 +199,131 @@ final class StockMonitor {
         if let data = try? JSONEncoder().encode(cache) {
             defaults.set(data, forKey: Self.cacheKey)
         }
+        saveHoldingNames()
+    }
+
+    private func saveHoldingNames() {
+        let saved = Set(holdings.map(\.symbol))
+        defaults.set(resolvedNames.filter { saved.contains($0.key) }, forKey: Self.companyNamesKey)
+    }
+
+    static func preferredName(for quote: Row?, lookup: String?) -> String? {
+        var quoted = quote?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if quoted?.isEmpty == true || quoted == "--" ||
+            quoted?.uppercased() == quote?.code.uppercased() ||
+            quoted?.uppercased() == quote?.symbol.uppercased() { quoted = nil }
+        if let quoted, containsChinese(quoted) { return quoted }
+        return lookup ?? quoted
+    }
+
+    private static func containsChinese(_ name: String) -> Bool {
+        name.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+    }
+
+    func companyName(for symbol: String) -> String? {
+        let key = Self.normalize(symbol)
+        lock.lock()
+        defer { lock.unlock() }
+        return Self.preferredName(for: portfolioQuotes[key], lookup: resolvedNames[key])
+    }
+
+    // Explicit editor lookups use the security directory, independently of price polling.
+    // Called on the main thread. Repeated edits for one symbol share the pending request.
+    func resolveCompanyName(for symbol: String, completion: @escaping (String?) -> Void) {
+        let key = Self.normalize(symbol)
+        guard PortfolioHolding.isValidSymbol(key) else { completion(nil); return }
+        let cached = companyName(for: key)
+        if let cached, Self.containsChinese(cached) || resolvedNames[key] != nil {
+            completion(cached)
+            return
+        }
+        if nameLookups[key] != nil {
+            nameLookups[key]?.append(completion)
+            return
+        }
+        nameLookups[key] = [completion]
+        searchSecurities(key) { [weak self] results in
+            guard let self else { return }
+            if let match = results.exactCode {
+                self.rememberSecurity(.init(symbol: key, name: match.name))
+            }
+            let result = self.companyName(for: key)
+            let pending = self.nameLookups.removeValue(forKey: key) ?? []
+            for callback in pending { callback(result) }
+        }
+    }
+
+    func rememberSecurity(_ stock: StockSecurity) {
+        lock.lock()
+        resolvedNames[stock.symbol] = stock.name
+        lock.unlock()
+        if holdings.contains(where: { $0.symbol == stock.symbol }) { saveHoldingNames() }
+    }
+
+    // Search the security directory and merge verified names that are available offline.
+    // Only a successful directory response can establish that a bare ticker is unambiguous.
+    @discardableResult
+    func searchSecurities(_ input: String, completion: @escaping (StockSearchResults) -> Void) -> Task<Void, Never>? {
+        let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            completion(.init(query: query, directory: [], cached: []))
+            return nil
+        }
+        let qualified = StockSecurity.qualifiedSymbol(query)
+        let cached = Set(resolvedNames.keys).union(cache.quotes.keys).sorted().compactMap { symbol -> StockSecurity? in
+            companyName(for: symbol).map { StockSecurity(symbol: symbol, name: $0) }
+        }
+        let local = StockSearchResults(query: query, directory: nil, cached: cached)
+        if let exact = local.exactCode, Self.containsChinese(exact.name) || resolvedNames[exact.symbol] != nil {
+            completion(local)
+            return nil
+        }
+        return Task { @MainActor in
+            var matchText = query
+            var result = await directorySearch(qualified.map(Self.displayCode) ?? query)
+            let legacy = Self.normalize(query)
+            if !Task.isCancelled, query.lowercased().hasPrefix("us"), qualified == nil, PortfolioHolding.isValidSymbol(legacy),
+               let literal = result, !literal.contains(where: { $0.matchesCode(query) }) {
+                matchText = legacy
+                result = await directorySearch(Self.displayCode(legacy))
+            }
+            guard !Task.isCancelled else { return }
+            completion(.init(query: matchText, directory: result, cached: cached))
+        }
+    }
+
+    private func directorySearch(_ query: String) async -> [StockSecurity]? {
+        var parts = URLComponents(string: "https://smartbox.gtimg.cn/s3/")!
+        parts.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "t", value: "all")]
+        guard let url = parts.url,
+              let (data, response) = try? await session.data(for: URLRequest(url: url, timeoutInterval: 5)),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return StockSecurity.directoryResults(in: data)
+    }
+
+    static func directoryName(in data: Data, for symbol: String) -> String? {
+        StockSecurity.directoryResults(in: data)?.first(where: { $0.matchesCode(symbol) })?.name
     }
 
     var snapshot: [Row] {
         lock.lock()
         defer { lock.unlock() }
         return rows
+    }
+
+    func portfolioPage(at date: Date) -> PortfolioPage {
+        lock.lock()
+        let positions = publishedHoldings
+        let quotes = portfolioQuotes
+        let names = resolvedNames
+        let origin = pageOrigin
+        lock.unlock()
+        return PortfolioValuation.page(holdings: positions, quotes: quotes, companyNames: names, at: date,
+                                       elapsed: date.timeIntervalSince(origin))
+    }
+
+    func portfolioData(at date: Date = Date()) -> Data {
+        (try? JSONEncoder().encode(portfolioPage(at: date))) ?? Data("{}".utf8)
     }
 
     func jsonData() -> Data {
@@ -223,17 +414,58 @@ final class StockMonitor {
         return out
     }
 
+    private static let portfolioBitmaps: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    static func portfolioNameBitmap(_ name: String) -> Data? {
+        let key = name as NSString
+        if let bitmap = portfolioBitmaps.object(forKey: key) { return bitmap as Data }
+        let width = 64
+        func line(_ text: String, size: CGFloat) -> CTLine {
+            let font = NSFont(name: "PingFangSC-Regular", size: size) ?? .systemFont(ofSize: size)
+            return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: NSColor.white
+            ]))
+        }
+        var text = line(name, size: 15)
+        if CTLineGetTypographicBounds(text, nil, nil, nil) > Double(width) {
+            let small = line(name, size: 12)
+            text = CTLineCreateTruncatedLine(small, Double(width), .end, line("…", size: 12)) ?? small
+        }
+        guard let ctx = CGContext(data: nil, width: width, height: nameH, bitsPerComponent: 8,
+                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        ctx.setFillColor(gray: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: nameH))
+        let bounds = CTLineGetBoundsWithOptions(text, .useGlyphPathBounds)
+        ctx.textPosition = CGPoint(x: 0, y: floor((CGFloat(nameH) - bounds.height) / 2 - bounds.minY))
+        CTLineDraw(text, ctx)
+        var bits = Data(repeating: 0, count: width * nameH / 8)
+        withExtendedLifetime(ctx) {
+            for i in 0..<(width * nameH) where pixels[i] >= 148 {
+                bits[i / 8] |= 0x80 >> (i % 8)
+            }
+        }
+        guard bits.contains(where: { $0 != 0 }) else { return nil }
+        portfolioBitmaps.setObject(bits as NSData, forKey: key)
+        return bits
+    }
+
     private func poll() {
         timer?.invalidate()
         timer = nil
-        guard isRunning, !watchlist.isEmpty else { return }
+        guard isRunning, !subscribed.isEmpty else { return }
 
         let date = now()
         let nextSecond = date.addingTimeInterval(1)
         var nextCheck = Date.distantFuture
         var due = Set<String>()
         var snapshots: [String: Date] = [:]
-        for (market, symbols) in Dictionary(grouping: watchlist, by: StockMarket.init(symbol:)) {
+        for (market, symbols) in Dictionary(grouping: subscribed, by: StockMarket.init(symbol:)) {
             let window = market.window(at: date)
             nextCheck = min(nextCheck, window.until)
             switch window.phase {
@@ -241,7 +473,7 @@ final class StockMonitor {
                 due.formUnion(symbols)
                 nextCheck = min(nextCheck, nextSecond)
             case .snapshot(let event):
-                for symbol in symbols where cache.lastSnapshot[symbol] != event {
+                for symbol in symbols where snapshotAttempts[symbol] != event {
                     due.insert(symbol)
                     snapshots[symbol] = event
                 }
@@ -252,7 +484,7 @@ final class StockMonitor {
 
         if !due.isEmpty {
             if activeTask == nil {
-                fetch(symbols: watchlist.filter { due.remove($0) != nil }, snapshots: snapshots)
+                fetch(symbols: subscribed.filter { due.remove($0) != nil }, snapshots: snapshots)
             } else {
                 // The last live request may still be in flight at the closing bell.
                 nextCheck = min(nextCheck, nextSecond)
@@ -283,14 +515,19 @@ final class StockMonitor {
             DispatchQueue.main.async {
                 guard let self, self.isRunning, self.requestGeneration == generation else { return }
                 self.activeTask = nil
-                let current = Set(self.watchlist)
-                for row in parsed where current.contains(row.symbol) {
+                let current = Set(self.subscribed)
+                let receivedAt = self.now()
+                for var row in parsed where current.contains(row.symbol) {
+                    row.receivedAt = receivedAt
                     self.cache.quotes[row.symbol] = row
+                    if let event = snapshots[row.symbol] {
+                        self.cache.lastSnapshot[row.symbol] = event
+                    }
                 }
                 self.publishQuotes()
                 if !snapshots.isEmpty {
                     for (symbol, event) in snapshots where current.contains(symbol) {
-                        self.cache.lastSnapshot[symbol] = event
+                        self.snapshotAttempts[symbol] = event
                     }
                     self.saveCache()
                 }

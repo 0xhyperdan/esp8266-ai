@@ -70,7 +70,7 @@ sealed class TrayAppContext : ApplicationContext
         {
             var input = InputDialog.Show(
                 "自选股",
-                "逗号分隔的腾讯行情代码：sh/sz=A股、hk=港股、us=美股\n例如 sh600519,hk00700,usAAPL（设备最多显示 4 只）",
+                "逗号分隔的腾讯行情代码：sh/sz=A股、hk=港股、us=美股\n例如 sh600519,hk00700,usAAPL（设备最多显示 5 只）",
                 string.Join(",", StockMonitor.Symbols), "sh000001,usAAPL");
             if (input != null)
             {

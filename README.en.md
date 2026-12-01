@@ -20,7 +20,7 @@
   <img src="docs/images/hero.jpg" width="640" alt="AI Mac mini screen">
 </p>
 
-This retro mini-TV defaults to a weather clock and can switch between music, stocks, and salary pages. The Mac bridge supports Wi-Fi and USB; Windows currently supports Wi-Fi only and does not provide weather data or location. The device retains provisioning, web administration, brightness, OTA, battery status, and IMU rotation; the Mac bridge supports multiple devices.
+This retro mini-TV defaults to a weather clock and can switch between music, stock quotes, portfolio, and salary pages. The Mac bridge supports Wi-Fi and USB; Windows currently supports Wi-Fi only and does not provide weather data or location. The device retains provisioning, web administration, brightness, OTA, battery status, and IMU rotation; the Mac bridge supports multiple devices.
 
 ## Features
 
@@ -28,6 +28,7 @@ This retro mini-TV defaults to a weather clock and can switch between music, sto
 |---|---|
 | <img src="docs/images/weather-clock.png" width="240" alt="Weather clock"> | **FuBoTV weather clock**<br>Reuses the factory weather, humidity, and astronaut artwork to show weather, air quality, date/time, temperature, and humidity. macOS supports automatic location or a manual city; the device ticks seconds locally. |
 | <img src="docs/images/music.jpg" width="360" alt="Music playback"> | **Now-playing display**<br>Album art, title, artist, and progress stay in sync. Music temporarily replaces the default weather page and returns when playback stops. |
+| <img src="docs/images/portfolio.png" width="240" alt="Example portfolio dashboard"> | **Portfolio dashboard (Mac bridge)**<br>Right-click the menu-bar icon and open the portfolio editor to match a symbol or search by company name, then enter the average unit cost and quantity. The panel groups market value, cost, unrealized P&L, and return by quote currency. It refreshes every second during trading and rotates through pairs of positions every eight seconds. Select the portfolio display mode on firmware 1.2.0 or later. |
 
 Also included:
 

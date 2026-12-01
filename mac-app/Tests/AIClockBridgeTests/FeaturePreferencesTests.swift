@@ -22,12 +22,12 @@ final class FeaturePreferencesTests: XCTestCase {
         let preferences = FeaturePreferences(defaults: defaults)
 
         XCTAssertEqual(DisplayModeDescriptor.configurable.map(\.mode),
-                       ["music", "stock", "salary"])
+                       ["music", "stock", "portfolio", "salary"])
         XCTAssertEqual(preferences.enabledOptionalModes,
-                       ["music", "stock", "salary"])
+                       ["music", "stock", "portfolio", "salary"])
         XCTAssertEqual(DisplayModeDescriptor.selectableModes(
             enabledOptionalModes: preferences.enabledOptionalModes
-        ), ["weather", "music", "stock", "salary"])
+        ), ["weather", "music", "stock", "portfolio", "salary"])
     }
 
     func testDisabledFeaturePersistsAndIsRemovedFromSelectableModes() {
@@ -36,10 +36,10 @@ final class FeaturePreferencesTests: XCTestCase {
         preferences.setEnabled(false, for: "music")
 
         XCTAssertFalse(preferences.isEnabled("music"))
-        XCTAssertEqual(preferences.enabledOptionalModes, ["stock", "salary"])
+        XCTAssertEqual(preferences.enabledOptionalModes, ["stock", "portfolio", "salary"])
         XCTAssertEqual(DisplayModeDescriptor.selectableModes(
             enabledOptionalModes: preferences.enabledOptionalModes
-        ), ["weather", "stock", "salary"])
+        ), ["weather", "stock", "portfolio", "salary"])
     }
 
     func testStoredModesAreNormalizedToCatalogOrder() {
@@ -54,15 +54,15 @@ final class FeaturePreferencesTests: XCTestCase {
         XCTAssertEqual(DisplayModeDescriptor.normalizedMode("weather"), "weather")
     }
 
-    func testRemovedNetworkPreferenceIsDiscardedWithoutEnablingOtherFeatures() {
+    func testPortfolioIsAddedAlongsideAnExistingStockPreference() {
         defaults.set(["net", "stock"], forKey: FeaturePreferences.storageKey)
         defaults.set(5, forKey: FeaturePreferences.catalogVersionKey)
         let preferences = FeaturePreferences(defaults: defaults)
 
-        XCTAssertEqual(preferences.enabledOptionalModes, ["stock"])
-        XCTAssertEqual(defaults.array(forKey: FeaturePreferences.storageKey) as? [String], ["stock"])
+        XCTAssertEqual(preferences.enabledOptionalModes, ["stock", "portfolio"])
+        XCTAssertEqual(defaults.array(forKey: FeaturePreferences.storageKey) as? [String], ["stock", "portfolio"])
         XCTAssertEqual(DisplayModeDescriptor.normalizedMode("net"), "weather")
-        XCTAssertEqual(defaults.integer(forKey: FeaturePreferences.catalogVersionKey), 7)
+        XCTAssertEqual(defaults.integer(forKey: FeaturePreferences.catalogVersionKey), 8)
     }
 
     func testWeatherIsAlwaysSelectableAndCannotBeDisabled() {
@@ -70,15 +70,15 @@ final class FeaturePreferencesTests: XCTestCase {
         defaults.set(2, forKey: FeaturePreferences.catalogVersionKey)
         let preferences = FeaturePreferences(defaults: defaults)
 
-        XCTAssertEqual(preferences.enabledOptionalModes, ["music", "stock"])
+        XCTAssertEqual(preferences.enabledOptionalModes, ["music", "stock", "portfolio"])
         XCTAssertTrue(preferences.isEnabled("weather"))
 
         preferences.setEnabled(false, for: "weather")
-        XCTAssertEqual(preferences.enabledOptionalModes, ["music", "stock"])
+        XCTAssertEqual(preferences.enabledOptionalModes, ["music", "stock", "portfolio"])
         XCTAssertEqual(DisplayModeDescriptor.selectableModes(
             enabledOptionalModes: preferences.enabledOptionalModes
-        ), ["weather", "music", "stock"])
-        XCTAssertEqual(defaults.integer(forKey: FeaturePreferences.catalogVersionKey), 7)
+        ), ["weather", "music", "stock", "portfolio"])
+        XCTAssertEqual(defaults.integer(forKey: FeaturePreferences.catalogVersionKey), 8)
     }
 
     func testLegacyAndUnknownModesMigrateToWeather() {

@@ -19,6 +19,7 @@
 "ota.credentials.invalid.message" = "用户名和密码不能为空。";
 "ota.cancel" = "取消";
 "ota.success.title" = "固件更新成功";
+"ota.display.failed" = "原页面恢复失败。%@";
 "ota.success.message" = "设备 %@ 已重新上线，固件版本为 %@。";
 "ota.failed.title" = "固件更新失败";
 "ota.progress.title" = "Wi-Fi 固件更新";

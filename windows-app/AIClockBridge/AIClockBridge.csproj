@@ -12,12 +12,15 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>AIClockBridge</AssemblyName>
+    <Version>1.3.0</Version>
     <RootNamespace>AIClockBridge</RootNamespace>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\happy-mac.png" />
+    <EmbeddedResource Include="../../mac-app/Sources/AIClockBridge/Resources/StockMarketDays.json"
+                      LogicalName="AIClockBridge.StockMarketDays.json" />
   </ItemGroup>
 
 </Project>

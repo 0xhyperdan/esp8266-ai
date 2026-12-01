@@ -12,10 +12,10 @@ static class Program
         var service = new StatusService();
         var nowPlaying = new NowPlayingMonitor();
         nowPlaying.Start();
-        var stockMonitor = new StockMonitor();
+        using var stockMonitor = new StockMonitor();
         stockMonitor.Start();
 
-        var server = new MiniHttpServer(Port,
+        using var server = new MiniHttpServer(Port,
             routes: new()
             {
                 ["/"] = () => service.Snapshot(nowPlaying.Snapshot.Playing),
@@ -50,7 +50,14 @@ static class Program
         }
         catch (Exception error)
         {
+            // WinExe has no console, so logging alone leaves a silent dead
+            // tray icon. Tell the user and exit instead of pretending to serve.
             Console.Error.WriteLine($"[bridge] failed to bind port {Port}: {error.Message}");
+            MessageBox.Show(
+                $"桥接服务无法监听端口 {Port}：{error.Message}\n\n" +
+                "请关闭占用该端口的程序后重新启动。",
+                "AI Clock Bridge", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
         }
 
         using var context = new TrayAppContext(Port);

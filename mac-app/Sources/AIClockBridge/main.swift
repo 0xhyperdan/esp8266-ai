@@ -92,6 +92,11 @@ service.musicPlayingProvider = {
 }
 
 let stockMonitor = StockMonitor()
+func configureQuoteSources() {
+    stockMonitor.configureSources(watchlist: featurePreferences.isEnabled("stock"),
+                                  portfolio: featurePreferences.isEnabled("portfolio"))
+}
+configureQuoteSources()
 let weatherMonitor = WeatherMonitor()
 let printerBridge = PrinterBridge.shared
 let printerScreenRenderer = PrinterScreenRenderer(statusProvider: { printerBridge.snapshot() })
@@ -113,6 +118,7 @@ let server = HTTPServer(port: port, routes: [
     "/status": { service.snapshot().jsonData() },
     "/music": { nowPlaying.jsonData() },
     "/stock": { stockMonitor.jsonData() },
+    "/portfolio": { stockMonitor.portfolioData() },
     "/weather": { weatherMonitor.jsonData() },
     "/printer": { printerScreenRenderer.envelopeJSON() },
 ], binaryRoutes: [
@@ -128,14 +134,17 @@ let server = HTTPServer(port: port, routes: [
 // Remember it (for auto-pairing / DHCP-change self-healing) and adopt it
 // outright when no device is configured yet.
 server.onRequest = { path, ip in
-    guard path == "/status" || path == "/music" || path == "/stock"
+    guard path == "/status" || path == "/music" || path == "/stock" || path == "/portfolio"
             || path == "/weather" || path == "/weather/screen.raw"
             || path == "/weather/astronaut.raw" || path == "/printer"
             || path == "/printer/screen.raw",
           ip != "127.0.0.1", ip != "::1", !ip.isEmpty else { return }
-    DeviceClient.devicePollAt = Date()
-    DeviceClient.lastSeenIP = ip
-    DeviceClient.registerDevice(ip)
+    let receivedAt = Date()
+    DispatchQueue.main.async {
+        DeviceClient.devicePollAt = receivedAt
+        if DeviceClient.lastSeenIP != ip { DeviceClient.lastSeenIP = ip }
+        DeviceClient.registerDevice(ip)
+    }
 }
 do {
     try server.start()
@@ -148,10 +157,9 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let runtime = AppRuntimeController(
     featurePreferences: featurePreferences,
-    alwaysOnActivities: [serialLink, printerBridge],
+    alwaysOnActivities: [serialLink, printerBridge, stockMonitor],
     featureActivities: [
         "music": nowPlaying,
-        "stock": stockMonitor,
         "weather": weatherMonitor,
     ],
     pairingAction: { DeviceClient.healPairingIfNeeded(port: port) },
@@ -167,6 +175,7 @@ if ProcessInfo.processInfo.environment["AICLOCK_HEADLESS"] == "1" {
                                 weatherMonitor: weatherMonitor, port: port,
                                 featurePreferences: featurePreferences,
                                 featureConfigurationChanged: {
+                                    configureQuoteSources()
                                     runtime.applyFeatureConfiguration()
                                 })
 }

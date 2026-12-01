@@ -11,19 +11,33 @@ PREVIEW_PATH = Path("/private/tmp/aiclock-ui-labels.png")
 
 LABELS = [
     ("STOCK_LABEL", "stock_label_bits", "\u80a1\u7968", 11, 22, 12),
-    # salary clock page (poster-style: 每秒进账 / gold coin / progress bar)
-    ("SALARY_TITLE", "salary_title_bits", "\u6bcf\u79d2\u8fdb\u8d26", 24, 96, 26),
+    # Salary page labels.
     ("SALARY_RATE_PREFIX", "salary_rate_prefix_bits", "\u6bcf\u79d2", 16, 32, 18),
     ("SALARY_YUAN", "salary_yuan_bits", "\u5143", 16, 16, 18),
     ("SALARY_EARNED_PREFIX", "salary_earned_prefix_bits", "\u5df2\u6323", 16, 32, 18),
     ("SALARY_FOOTER_PREFIX", "salary_footer_prefix_bits", "\u6708\u85aa", 16, 32, 18),
-    ("SALARY_STATUS_EARNING", "salary_status_earning_bits", "\u8ba1\u85aa\u4e2d", 14, 42, 16),
+    ("SALARY_STATUS_EARNING", "salary_status_earning_bits", "摸鱼中", 14, 42, 16),
     ("SALARY_STATUS_LUNCH", "salary_status_lunch_bits", "\u5348\u4f11\u6682\u505c", 14, 56, 16),
     ("SALARY_STATUS_WEEKEND", "salary_status_weekend_bits", "\u5468\u672b\u6682\u505c", 14, 56, 16),
     ("SALARY_STATUS_BEFORE", "salary_status_before_bits", "\u4e0a\u73ed\u524d", 14, 42, 16),
     ("SALARY_STATUS_AFTER", "salary_status_after_bits", "\u5df2\u4e0b\u73ed", 14, 42, 16),
     ("SALARY_STATUS_CONFIG", "salary_status_config_bits", "\u8bf7\u5148\u914d\u7f6e\u85aa\u8d44", 14, 84, 16),
     ("SALARY_STATUS_CLOCK", "salary_status_clock_bits", "\u7b49\u5f85\u65f6\u949f", 14, 56, 16),
+    ("PF_TITLE", "pf_title", "持仓总览", 15, 60, 18),
+    ("PF_PNL", "pf_pnl", "浮动盈亏", 11, 44, 14),
+    ("PF_RATE", "pf_rate", "收益率", 11, 33, 14),
+    ("PF_VALUE", "pf_value", "持仓市值", 11, 44, 14),
+    ("PF_COST", "pf_cost", "持仓成本", 11, 44, 14),
+    ("PF_ROWS", "pf_rows", "持仓", 11, 22, 14),
+    ("PF_GAIN", "pf_gain", "盈亏", 11, 22, 14),
+    ("PF_LIVE", "pf_live", "盘中", 11, 22, 14),
+    ("PF_CLOSE", "pf_close", "休市快照", 11, 44, 14),
+    ("PF_STALE", "pf_stale", "行情延迟", 11, 44, 14),
+    ("PF_WAIT", "pf_wait", "待报价", 11, 33, 14),
+    ("PF_SETUP", "pf_setup", "待配置", 11, 33, 14),
+    ("PF_LINK", "pf_link", "等待连接 Mac", 14, 92, 18),
+    ("PF_EMPTY", "pf_empty", "添加第一笔持仓", 18, 126, 22),
+    ("PF_HINT", "pf_hint", "在 Mac 菜单栏打开「股票账户与持仓」", 11, 196, 14),
 ]
 
 
@@ -31,6 +45,8 @@ def render(text: str, font_size: int, width: int, height: int) -> Image.Image:
     font = ImageFont.truetype(FONT_PATH, font_size)
     bbox = font.getbbox(text)
     glyph_height = bbox[3] - bbox[1]
+    if bbox[2] > width or glyph_height > height:
+        raise ValueError(f"Label exceeds its {width}x{height} bitmap: {text}")
     y = (height - glyph_height) // 2 - bbox[1]
     image = Image.new("L", (width, height), 0)
     ImageDraw.Draw(image).text((0, y), text, font=font, fill=255)

@@ -5,11 +5,12 @@ import Foundation
 
 struct DeviceInfo {
     var printer = PrinterStatus()
+    var portfolioSupported = false
     var board = ""
     var ip = ""
     var ssid = ""
     var bridge = ""
-    var mode = "weather"    // configured: weather | net | music | stock | salary
+    var mode = "weather"    // configured screen, as reported by the firmware
     var effective = "weather" // weather may temporarily promote to music
     var showing = ""
     var lastUpdateS = -1    // seconds since the device last got /status data, -1 = never
@@ -36,6 +37,7 @@ struct DeviceInfo {
     var salaryEarnedYuan = 0.0
     var salaryRateYuanPerSecond = 0.0
     var salaryStatus = "CONFIGURE SALARY"
+    var salaryWorking: Bool?
 }
 
 struct OTACredentials: Codable, Equatable {
@@ -151,7 +153,7 @@ final class DeviceClient {
         baseURL(for: host)
     }
 
-    private static func baseURL(for address: String) -> URL? {
+    static func baseURL(for address: String) -> URL? {
         let h = DeviceRegistry.normalize(address)
         guard !h.isEmpty else { return nil }
         return URL(string: h.hasPrefix("http") ? h : "http://\(h)")
@@ -172,13 +174,13 @@ final class DeviceClient {
         fetchLANInfo(address: host, completion: completion)
     }
 
-    private static func fetchLANInfo(address: String,
-                                     completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
+    static func fetchLANInfo(address: String,
+                             completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
         guard let base = baseURL(for: address) else {
             completion(.failure(Self.noHostError))
             return
         }
-        var req = URLRequest(url: base.appendingPathComponent("api/info"))
+        var req = URLRequest(url: base.appendingPathComponent("api/info"), cachePolicy: .reloadIgnoringLocalCacheData)
         req.timeoutInterval = 5
         URLSession.shared.dataTask(with: req) { data, _, error in
             var result: Result<DeviceInfo, Error>
@@ -245,6 +247,7 @@ final class DeviceClient {
         info.weatherAnimationFrames =
             (weatherAnimation?["frames"] as? NSNumber)?.intValue ?? 0
         info.firmwareVersion = obj["fw"] as? String ?? ""
+        info.portfolioSupported = (obj["portfolio"] as? [String: Any])?["supported"] as? Bool ?? false
         info.otaAvailable = obj["ota"] as? Bool ?? false
         let salary = obj["salary"] as? [String: Any]
         info.salaryMonthlyYuan = ((salary?["monthly_fen"] as? NSNumber)?.doubleValue ?? 0) / 100.0
@@ -264,16 +267,35 @@ final class DeviceClient {
         info.salaryEarnedYuan = (salary?["earned_yuan"] as? NSNumber)?.doubleValue ?? 0
         info.salaryRateYuanPerSecond = (salary?["rate_yuan_per_second"] as? NSNumber)?.doubleValue ?? 0
         info.salaryStatus = salary?["status"] as? String ?? "CONFIGURE SALARY"
+        info.salaryWorking = salary?["working"] as? Bool
         return info
     }
 
-    /// POST /api/display  mode=weather|net|music|stock|weather|salary
+    /// POST /api/display selects a screen by its display mode identifier.
     static func setDisplayMode(_ mode: String, completion: @escaping (Error?) -> Void) {
         if shouldUseWiredTransport, wiredCommandHandler?(["display": mode]) == true {
             completion(nil)
             return
         }
         postForm(path: "api/display", fields: ["mode": mode], completion: completion)
+    }
+
+    static func restoreDisplayAfterUpdate(previous: String, current: DeviceInfo, at base: URL,
+                                          completion: @escaping (Error?) -> Void) {
+        guard current.mode == "weather",
+              ["music", "stock", "portfolio", "salary", "printer"].contains(previous) else {
+            completion(nil)
+            return
+        }
+        postForm(path: "api/display", fields: ["mode": previous], at: base) { error in
+            if let error { completion(error); return }
+            fetchLANInfo(address: base.absoluteString) { result in
+                switch result {
+                case let .success(info): completion(info.board == current.board && info.mode == previous ? nil : badResponseError)
+                case let .failure(error): completion(error)
+                }
+            }
+        }
     }
 
     /// Saves monthly salary and the paid work schedule, then shows the salary page.
@@ -328,14 +350,10 @@ final class DeviceClient {
 
     /// Uploads a firmware image over the authenticated Web OTA route,
     /// then waits for the device to restart and answer /api/info again.
-    static func uploadFirmware(_ firmware: Data, boardID: String,
+    static func uploadFirmware(_ firmware: Data, to base: URL, boardID: String,
                                credentials: OTACredentials,
                                progress: @escaping (FirmwareUpdateProgress) -> Void,
                                completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
-        guard let base = baseURL else {
-            completion(.failure(Self.noHostError))
-            return
-        }
         guard isValidFirmwareImage(firmware, boardID: boardID) else {
             completion(.failure(NSError(domain: "DeviceClient", code: 10,
                 userInfo: [NSLocalizedDescriptionKey:
@@ -361,15 +379,16 @@ final class DeviceClient {
             }
             progress(.restarting)
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                pollAfterFirmwareUpdate(base: base, attemptsRemaining: 45, completion: completion)
+                pollAfterFirmwareUpdate(base: base, boardID: boardID, deadline: .now() + 360, completion: completion)
             }
         })
         activeFirmwareUploads[identifier] = uploader
         uploader.start(request: request, body: body)
     }
 
-    static func isValidFirmwareImage(_ data: Data, boardID: String = "") -> Bool {
+    static func isValidFirmwareImage(_ data: Data, boardID: String? = nil) -> Bool {
         guard data.count >= 4096, data.first == 0xE9 else { return false }
+        guard let boardID else { return true }
         let normalized = boardID.lowercased()
         if normalized.contains("esp32-s3") {
             return firmwareChipID(data) == 9
@@ -377,7 +396,7 @@ final class DeviceClient {
         if normalized.contains("esp8266") {
             return firmwareChipID(data) != 9
         }
-        return true
+        return false
     }
 
     static func firmwareTargetName(for boardID: String) -> String {
@@ -404,22 +423,22 @@ final class DeviceClient {
         return body
     }
 
-    private static func pollAfterFirmwareUpdate(base: URL, attemptsRemaining: Int,
+    private static func pollAfterFirmwareUpdate(base: URL, boardID: String, deadline: DispatchTime,
                                                 completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
-        guard attemptsRemaining > 0 else {
+        guard DispatchTime.now() < deadline else {
             completion(.failure(NSError(domain: "DeviceClient", code: 11,
-                userInfo: [NSLocalizedDescriptionKey: "The device did not return after the firmware update."])))
+                userInfo: [NSLocalizedDescriptionKey: "The upload was accepted. The device has not yet confirmed its firmware."])))
             return
         }
-        var request = URLRequest(url: base.appendingPathComponent("api/info"))
-        request.timeoutInterval = 1
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            if let data = data, let info = decodeInfo(data) {
+        var request = URLRequest(url: base.appendingPathComponent("api/info"), cachePolicy: .reloadIgnoringLocalCacheData)
+        request.timeoutInterval = 6
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            if let data, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let info = decodeInfo(data), info.board == boardID {
                 DispatchQueue.main.async { completion(.success(info)) }
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    pollAfterFirmwareUpdate(base: base, attemptsRemaining: attemptsRemaining - 1,
-                                            completion: completion)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    pollAfterFirmwareUpdate(base: base, boardID: boardID, deadline: deadline, completion: completion)
                 }
             }
         }.resume()
@@ -427,9 +446,9 @@ final class DeviceClient {
 
     // MARK: - internals
 
-    private static func postForm(path: String, fields: [String: String],
+    private static func postForm(path: String, fields: [String: String], at target: URL? = nil,
                                  completion: @escaping (Error?) -> Void) {
-        guard let base = baseURL else {
+        guard let base = target ?? baseURL else {
             completion(Self.noHostError)
             return
         }

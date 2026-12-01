@@ -7,10 +7,10 @@
 
 // ---- Firmware identity (shown on the first-time WiFi setup screen & /api/info) ----
 #if defined(AICLOCK_BOARD_ESP32_S3_TOUCH_LCD_1_54)
-#define FW_VERSION "1.1.1-s3"
+#define FW_VERSION "1.3.4-s3"
 #define AICLOCK_BOARD_ID "waveshare-esp32-s3-touch-lcd-1.54"
 #else
-#define FW_VERSION "1.1.1"
+#define FW_VERSION "1.3.4"
 #define AICLOCK_BOARD_ID "esp8266-fubotv-sd2"
 #endif
 

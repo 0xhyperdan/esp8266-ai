@@ -87,7 +87,11 @@ final class WeatherLocationTests: XCTestCase {
             timeZoneIdentifier: "Asia/Shanghai"
         )
         resolver.cityResult = .success(expected)
-        let monitor = WeatherMonitor(locationStore: store, locationResolver: resolver)
+        var previous = WeatherMonitor.Snapshot()
+        previous.temperature = 31
+        previous.airQualityIndex = 60
+        previous.updatedAt = Date()
+        let monitor = WeatherMonitor(initialSnapshot: previous, locationStore: store, locationResolver: resolver)
         let completed = expectation(description: "manual city resolved")
 
         monitor.setManualCity("\u{82CF}\u{5DDE}") { result in
@@ -99,6 +103,8 @@ final class WeatherLocationTests: XCTestCase {
         XCTAssertEqual(store.configuration.mode, .manual)
         XCTAssertEqual(store.configuration.location, expected)
         XCTAssertEqual(monitor.snapshot.city, expected.city)
+        XCTAssertNil(monitor.snapshot.temperature)
+        XCTAssertNil(monitor.snapshot.airQualityIndex)
     }
 }
 

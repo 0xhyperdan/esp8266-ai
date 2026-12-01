@@ -15,13 +15,14 @@ final class OTAUpdateController: NSObject {
             progressWindow?.makeKeyAndOrderFront(nil)
             return
         }
-        guard let host = DeviceClient.baseURL?.host, !host.isEmpty else {
+        let address = DeviceClient.host
+        guard let base = DeviceClient.baseURL(for: address), base.host != nil else {
             Self.alert(title: Self.text("ota.no_device.title", "Device address required"),
                        message: Self.text("ota.no_device.message", "Set the device address first."))
             return
         }
 
-        DeviceClient.fetchLANInfo { [weak self] result in
+        DeviceClient.fetchLANInfo(address: address) { [weak self] result in
             guard let self = self else { return }
             switch result {
             case let .success(info):
@@ -31,7 +32,7 @@ final class OTAUpdateController: NSObject {
                                                   "This device firmware does not support Wi-Fi updates."))
                     return
                 }
-                self.chooseFirmware(host: host, info: info)
+                self.chooseFirmware(at: base, info: info)
             case let .failure(error):
                 Self.alert(title: Self.text("ota.connect_failed.title", "Could not reach device"),
                            message: error.localizedDescription)
@@ -39,7 +40,8 @@ final class OTAUpdateController: NSObject {
         }
     }
 
-    private func chooseFirmware(host: String, info: DeviceInfo) {
+    private func chooseFirmware(at base: URL, info: DeviceInfo) {
+        guard let host = base.host else { return }
         let targetName = DeviceClient.firmwareTargetName(for: info.board)
         let panel = NSOpenPanel()
         let titleFormat = Self.text("ota.file.title", "Select %@ firmware")
@@ -64,7 +66,7 @@ final class OTAUpdateController: NSObject {
                 return
             }
             guard let credentials = credentials(host: host) else { return }
-            beginUpload(firmware, host: host, boardID: info.board, credentials: credentials)
+            beginUpload(firmware, to: base, device: info, credentials: credentials)
         } catch {
             Self.alert(title: Self.text("ota.read_failed.title", "Could not read firmware"),
                        message: error.localizedDescription)
@@ -116,16 +118,15 @@ final class OTAUpdateController: NSObject {
         return value
     }
 
-    private func beginUpload(_ firmware: Data, host: String, boardID: String,
+    private func beginUpload(_ firmware: Data, to base: URL, device: DeviceInfo,
                              credentials: OTACredentials) {
         updating = true
         showProgressWindow()
-        DeviceClient.uploadFirmware(firmware, boardID: boardID,
+        DeviceClient.uploadFirmware(firmware, to: base, boardID: device.board,
                                     credentials: credentials, progress: { [weak self] state in
             self?.apply(state)
         }, completion: { [weak self] result in
             guard let self = self else { return }
-            self.updating = false
             self.progressIndicator?.stopAnimation(nil)
             self.progressWindow?.close()
             self.progressWindow = nil
@@ -133,10 +134,18 @@ final class OTAUpdateController: NSObject {
             case let .success(info):
                 let version = info.firmwareVersion.isEmpty ? "?" : info.firmwareVersion
                 let format = Self.text("ota.success.message", "Device %@ is online with firmware %@.")
-                Self.alert(title: Self.text("ota.success.title", "Firmware updated"),
-                           message: String(format: format, info.ip, version))
+                DeviceClient.restoreDisplayAfterUpdate(previous: device.mode, current: info, at: base) { error in
+                    self.updating = false
+                    var message = String(format: format, info.ip, version)
+                    if let error {
+                        let detail = Self.text("ota.display.failed", "The previous screen could not be restored. %@")
+                        message += "\n" + String(format: detail, error.localizedDescription)
+                    }
+                    Self.alert(title: Self.text("ota.success.title", "Firmware updated"), message: message)
+                }
             case let .failure(error):
-                if (error as NSError).code == 401 { OTACredentialStore.delete(host: host) }
+                self.updating = false
+                if (error as NSError).code == 401, let host = base.host { OTACredentialStore.delete(host: host) }
                 Self.alert(title: Self.text("ota.failed.title", "Firmware update failed"),
                            message: error.localizedDescription)
             }
